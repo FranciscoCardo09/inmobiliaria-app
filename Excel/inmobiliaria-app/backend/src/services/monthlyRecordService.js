@@ -1376,6 +1376,44 @@ const _punitoryOutsideConcepts = (debt, livePun, record = null) => {
   return round2(Math.max(liveUnpaid + creditOnPunitory - _preClosePunitoryShift(debt, record), 0));
 };
 
+/** Fecha (Date) del último pago de una lista de transacciones, por fecha de pago. */
+function _lastPaymentDate(transactions) {
+  let last = null;
+  for (const t of transactions || []) {
+    const d = new Date(t.paymentDate);
+    if (!last || d > last) last = d;
+  }
+  return last;
+}
+
+/**
+ * Fecha en que se generó el saldo a favor que `record` recibe del mes anterior: el último pago
+ * de ese mes (o, si no tuvo pagos, la del anterior, y así). `null` si no se puede saber (p. ej.
+ * el primer mes de un contrato renovado): ahí se sigue calculando a hoy.
+ */
+async function _previousRecordCreditDate(record, tx) {
+  const prevs = await tx.monthlyRecord.findMany({
+    where: { contractId: record.contractId, monthNumber: { lt: record.monthNumber } },
+    orderBy: { monthNumber: 'desc' },
+    take: 6,
+    select: { transactions: { select: { paymentDate: true } } },
+  });
+  for (const p of prevs) {
+    const d = _lastPaymentDate(p.transactions);
+    if (d) return d;
+  }
+  return null;
+}
+
+/** "YYYY-MM-DD" (día local) de la fecha del crédito, nunca posterior a hoy; hoy si no hay fecha. */
+function creditCalculationDate(creditDate) {
+  const today = getTodayLocalString();
+  if (!creditDate) return today;
+  const d = new Date(creditDate);
+  const str = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return str < today ? str : today;
+}
+
 /**
  * Core cascading recalculation logic (must run inside a valid transaction)
  */
@@ -1452,6 +1490,9 @@ const _recalculateCore = async (recordIds, tx) => {
   let currentContractId = null;
   let expectedNextMonthNumber = null;
   let runningPreviousBalance = null;
+  // Día en que el saldo a favor que baja al mes siguiente terminó de existir: la fecha del
+  // último pago del mes que lo generó (o la heredada, si el crédito atraviesa un mes sin pagos).
+  let runningCreditDate = null;
 
   for (const record of records) {
     // El mes extra post-vencimiento cobra SÓLO servicios: el alquiler y el IVA son $0
@@ -1500,6 +1541,9 @@ const _recalculateCore = async (recordIds, tx) => {
     const activePreviousBalance = isNewContract
       ? record.previousBalance
       : runningPreviousBalance;
+    const activeCreditDate = isNewContract
+      ? (record.previousBalance > 0 ? await _previousRecordCreditDate(record, tx) : null)
+      : runningCreditDate;
 
     const ivaAmount = record.includeIva ? record.rentAmount * 0.21 : 0;
 
@@ -1530,7 +1574,12 @@ const _recalculateCore = async (recordIds, tx) => {
     // `syncDebtAppliedCreditFromRecord` (debtService.js) para el detalle y las guardas.
     if (openDebt) {
       const { syncDebtAppliedCreditFromRecord } = require('./debtService');
-      const synced = await syncDebtAppliedCreditFromRecord(openDebt.id, activePreviousBalance, tx);
+      // El crédito salda la deuda A LA FECHA EN QUE ENTRÓ la plata, no a hoy (caso Ponce,
+      // Octubre 2026: el pago del 21/11 sobre Septiembre dejaba $1.044.253,04 a favor y la mora
+      // de Octubre se calculaba al día en que se cargó el pago, una semana después).
+      const synced = await syncDebtAppliedCreditFromRecord(
+        openDebt.id, activePreviousBalance, tx, null, creditCalculationDate(activeCreditDate),
+      );
       // `openDebt` se leyó ANTES del sync y más abajo alimenta `calculateDebtPunitory` y
       // `_punitoryOutsideConcepts` — que lee `appliedCredit` para saber qué parte del
       // punitorio quedó cubierta por el saldo a favor. Sin refrescarlo acá, ese término se
@@ -1667,6 +1716,7 @@ const _recalculateCore = async (recordIds, tx) => {
     // fantasma (caso Yocsina 1615, Julio 2026: $11.142,92 condonados sobre un mes que ya
     // tenía +$0,08). Mismo criterio que `carryForwardCredit` del refresh, que mira `balance`.
     runningPreviousBalance = Math.max(Math.min(effectiveBalance, balance), 0);
+    runningCreditDate = _lastPaymentDate(record.transactions) || activeCreditDate;
 
     const isPaid = status === 'COMPLETE';
     const fullPaymentDate = isPaid && !record.fullPaymentDate ? new Date() : (isPaid ? record.fullPaymentDate : null);

@@ -3,7 +3,7 @@
  * (paired with proxyquire to inject into services that require '../lib/prisma').
  *
  * Supports: findUnique, findFirst, findMany, create, createMany, update,
- * updateMany, upsert, delete, deleteMany, count; plus $transaction (runs
+ * updateMany, upsert, delete, deleteMany, count, aggregate (_sum); plus $transaction (runs
  * callback with same client — no real isolation, fine for unit tests).
  *
  * Filters: equality, { in: [...] }, { notIn }, { not }, { lt/gt/lte/gte },
@@ -201,6 +201,14 @@ function makeTable() {
       return { count };
     },
     count: async ({ where } = {}) => rows.filter((r) => matchWhere(r, where || {})).length,
+    aggregate: async ({ where, _sum } = {}) => {
+      const matched = rows.filter((r) => matchWhere(r, where || {}));
+      const sums = {};
+      for (const k of Object.keys(_sum || {})) {
+        sums[k] = matched.length ? matched.reduce((acc, r) => acc + (r[k] || 0), 0) : null;
+      }
+      return { _sum: sums };
+    },
   };
 }
 

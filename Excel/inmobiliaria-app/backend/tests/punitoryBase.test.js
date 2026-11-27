@@ -198,6 +198,11 @@ test('A-03 (cierre): con pago parcial no hay catch-up al cerrar; el tramo vivo u
     punitoryStartDay: 10, punitoryGraceDay: 10, punitoryPercent: 0.006,
   };
   await prisma.monthlyRecord.create({ data: { ...monthlyRecord } });
+  // La transacción del pago parcial también como FILA (el fake no resuelve relaciones): el
+  // auto-heal de la deuda cuenta los pagos previos al cierre desde la tabla (`preClosePaid`).
+  await prisma.paymentTransaction.create({
+    data: { id: 'ptx-mes-0', monthlyRecordId: 'mr-2', amount: 10000, paymentDate: new Date(2026, 6, 15, 12, 0, 0), createdAt: new Date(2026, 6, 15, 15, 0, 0) },
+  });
   await prisma.contract.create({ data: { ...contract } });
 
   const debt = await debtService.createDebtFromMonthlyRecord(monthlyRecord, contract);

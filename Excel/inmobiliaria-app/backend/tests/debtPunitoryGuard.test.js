@@ -21,7 +21,15 @@ function buildService(prisma) {
   });
 }
 
-function preloadedFor(mr) {
+// El mes "muestra" `amountPaid` porque tuvo esos pagos ANTES del cierre: en la base real
+// `amountPaid` es siempre la suma de sus transacciones, y el auto-heal ahora cuenta sólo las
+// previas a la deuda (`preClosePaid`), así que el fixture las trae explícitas.
+const PRE_CLOSE = new Date(2000, 0, 1);
+function preloadedFor(rawMr) {
+  const mr = rawMr.transactions ? rawMr : {
+    ...rawMr,
+    transactions: rawMr.amountPaid ? [{ amount: rawMr.amountPaid, createdAt: PRE_CLOSE }] : [],
+  };
   return {
     contractMap: new Map([['c1', { punitoryStartDay: 4, punitoryGraceDay: 10, punitoryPercent: 0.02 }]]),
     holidayMap: new Map([[2026, []]]),

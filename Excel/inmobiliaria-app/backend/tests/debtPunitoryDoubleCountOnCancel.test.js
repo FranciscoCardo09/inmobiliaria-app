@@ -64,7 +64,8 @@ async function seedRecord(prisma, record) {
   await prisma.monthlyRecord.create({ data: { ...record } });
   for (const [i, t] of (record.transactions || []).entries()) {
     await prisma.paymentTransaction.create({
-      data: { id: `ptx-mes-${i}`, monthlyRecordId: record.id, amount: t.amount, paymentDate: t.paymentDate },
+      // `createdAt` = el día del pago: es previa al cierre (el auto-heal sólo cuenta ésas).
+      data: { id: `ptx-mes-${i}`, monthlyRecordId: record.id, amount: t.amount, paymentDate: t.paymentDate, createdAt: t.paymentDate },
     });
   }
 }

@@ -63,6 +63,11 @@ async function seedYocsina(prisma, debtOverrides = {}) {
       previousBalance: 1017110.08, amountPaid: 10457, status: 'PARTIAL', isCancelled: false,
     },
   });
+  // El pago del 18/07 (previo al cierre) como transacción: `amountPaid` del mes es su suma, y el
+  // auto-heal de la deuda cuenta sólo las transacciones previas a ella (`preClosePaid`).
+  await prisma.paymentTransaction.create({
+    data: { id: 'tx-jul-1807', monthlyRecordId: 'mr-jul', amount: 10457, paymentDate: new Date('2026-07-18T12:00:00.000Z'), createdAt: new Date('2026-07-18T15:00:00.000Z') },
+  });
   await prisma.monthlyRecord.create({
     data: {
       id: 'mr-ago', groupId: GROUP, contractId: CONTRACT, monthNumber: 4, periodMonth: 8, periodYear: 2026,

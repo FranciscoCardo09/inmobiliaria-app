@@ -365,6 +365,38 @@ const createDebtFromMonthlyRecord = async (rawRecord, contract) => {
 };
 
 /**
+ * Plata cobrada en el mes de la deuda ANTES de que la deuda existiera (los pagos del mes previos
+ * al cierre). Es lo único que el auto-heal de `calculateDebtPunitory` puede imputar contra el
+ * alquiler/servicios de una deuda sin pagos propios.
+ *
+ * NO sirve `monthlyRecord.amountPaid`: suma TODAS las transacciones del mes, incluidos los
+ * espejos de los pagos de la propia deuda (`payDebt` crea uno por cada pago), y además es un
+ * campo persistido que va un recálculo atrás. Bug real (caso Ponce, Octubre 2026, 27/11): se
+ * cargó por error $1.048.400 en la deuda de Octubre y se anuló. Durante la anulación la deuda ya
+ * tenía `amountPaid = 0` pero el mes todavía decía $1.048.400 pagados: el auto-heal concluía que
+ * el alquiler estaba cubierto, la mora en vivo daba $0 y `syncDebtAppliedCreditFromRecord`
+ * cerraba la deuda como saldada por crédito con crédito = sólo el alquiler. Se perdieron
+ * $245.782,06 de mora y Noviembre heredó $256.490,04 a favor en vez de $10.707,98.
+ *
+ * Mismo criterio que `recalculateDebtFromMonthlyRecord`: previa al cierre = creada antes que la
+ * deuda. Sin `createdAt` en la deuda (objetos armados a mano) se conserva el comportamiento viejo.
+ */
+const preClosePaid = async (db, debt, mr) => {
+  if (!debt.createdAt) return mr.amountPaid || 0;
+  const cutoff = new Date(debt.createdAt).getTime();
+  if (Array.isArray(mr.transactions) && mr.transactions.every((t) => t.createdAt)) {
+    return round2(mr.transactions
+      .filter((t) => new Date(t.createdAt).getTime() < cutoff)
+      .reduce((s, t) => s + (t.amount || 0), 0));
+  }
+  const agg = await db.paymentTransaction.aggregate({
+    where: { monthlyRecordId: debt.monthlyRecordId, createdAt: { lt: new Date(cutoff) } },
+    _sum: { amount: true },
+  });
+  return round2(agg._sum.amount || 0);
+};
+
+/**
  * Batch-load contracts and holidays needed by calculateDebtPunitory.
  * Call once before processing multiple debts to avoid N+1 queries.
  */
@@ -380,7 +412,11 @@ const preloadDebtDependencies = async (debts) => {
     }),
     monthlyRecordIds.length > 0 ? prisma.monthlyRecord.findMany({
       where: { id: { in: monthlyRecordIds } },
-      select: { id: true, servicesTotal: true, ivaAmount: true, rentAmount: true, amountPaid: true, punitoryAmount: true, previousBalance: true },
+      select: {
+        id: true, servicesTotal: true, ivaAmount: true, rentAmount: true, amountPaid: true, punitoryAmount: true, previousBalance: true,
+        // `preClosePaid` separa los pagos previos al cierre de los espejos de pagos de deuda.
+        transactions: { select: { amount: true, createdAt: true } },
+      },
     }) : Promise.resolve([]),
     ...years.map(year => getHolidaysForYear(year)),
   ]);
@@ -423,7 +459,7 @@ const calculateDebtPunitory = async (debt, paymentDate = getTodayLocalString(), 
     }
     
     if (mr) {
-      const imputation = calculateImputation(mr);
+      const imputation = calculateImputation({ ...mr, amountPaid: await preClosePaid(db, debt, mr) });
       const correctUnpaidServices = imputation.unpaidServices;
       const correctUnpaidRent = imputation.unpaidRent;
       // Bug (2026-07-16): NO se usa imputation.unpaidPunitory para corregir
@@ -2470,7 +2506,9 @@ const syncDebtServicesFromRecord = async (monthlyRecordId) => {
  * real: un test existente esperaba currentTotal=100000 con accumulatedPunitory
  * congelado en 0, y con ese doble conteo daba 121000, de más).
  */
-const syncDebtAppliedCreditFromRecord = async (debtId, currentPreviousBalance, tx = prisma, preloaded = null) => {
+const syncDebtAppliedCreditFromRecord = async (
+  debtId, currentPreviousBalance, tx = prisma, preloaded = null, calculationDate = getTodayLocalString(),
+) => {
   const debt = await tx.debt.findUnique({ where: { id: debtId } });
   if (!debt || debt.status === 'PAID') return null;
 
@@ -2487,7 +2525,12 @@ const syncDebtAppliedCreditFromRecord = async (debtId, currentPreviousBalance, t
   // (caso Yocsina 1615, Julio 2026: $97.200 de mora pagados con crédito → $97.886 a favor en
   // Agosto). Sin ningún pago el congelado está contenido en la mora en vivo (ver
   // `isDebtSettledAtAnchor`) y se sigue sin sumar.
-  const livePunitory = await calculateDebtPunitory(debt, getTodayLocalString(), { ...(preloaded || {}), db: tx }, true);
+  //
+  // `calculationDate`: el día en que el crédito llegó (lo pasa `_recalculateCore`: la fecha del
+  // pago que generó el sobrante). La deuda se salda con la mora devengada HASTA ESE DÍA, igual
+  // que si ese mismo pago se hubiera imputado a esta deuda con "Pagar varios". Si el crédito no
+  // alcanza, sólo topea `appliedCredit` y la deuda sigue abierta devengando a hoy.
+  const livePunitory = await calculateDebtPunitory(debt, calculationDate, { ...(preloaded || {}), db: tx }, true);
   const debtHasPayment = (debt.amountPaid || 0) > 0 || (debt.previousRecordPayment || 0) > 0;
   const liveTotalCeiling = debtHasPayment
     ? round2(Math.max(

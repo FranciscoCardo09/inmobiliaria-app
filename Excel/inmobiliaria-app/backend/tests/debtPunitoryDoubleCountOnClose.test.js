@@ -75,6 +75,11 @@ test('cerrar un mes con pago parcial NO duplica el tramo pago→cierre (caso Bru
 
   const record = buildRecord();
   await prisma.monthlyRecord.create({ data: { ...record } });
+  // La transacción del pago parcial también como FILA (el fake no resuelve relaciones): el
+  // auto-heal de la deuda cuenta los pagos previos al cierre desde la tabla (`preClosePaid`).
+  await prisma.paymentTransaction.create({
+    data: { id: 'ptx-mes-0', monthlyRecordId: record.id, amount: 198669, paymentDate: record.transactions[0].paymentDate, createdAt: new Date(2026, 6, 23, 15, 0, 0) },
+  });
   await prisma.contract.create({ data: { ...CONTRACT } });
 
   const debt = await debtService.createDebtFromMonthlyRecord(record, CONTRACT);

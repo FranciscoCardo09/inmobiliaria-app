@@ -158,7 +158,13 @@ test('syncDebtServicesFromRecord - un servicio agregado a un mes cerrado CON pag
 
 // ── Capa 2: el auto-heal de lectura ya no es un ratchet ──────────────────────
 
-const preloadedFor = (mr) => ({
+// `amountPaid` del fixture = pagos del mes ANTES del cierre (en la base real es la suma de sus
+// transacciones; el auto-heal cuenta sólo las previas a la deuda, ver `preClosePaid`).
+const PRE_CLOSE = new Date(2000, 0, 1);
+const withPreCloseTxs = (mr) => (mr.transactions ? mr : {
+  ...mr, transactions: mr.amountPaid ? [{ amount: mr.amountPaid, createdAt: PRE_CLOSE }] : [],
+});
+const preloadedFor = (rawMr, mr = withPreCloseTxs(rawMr)) => ({
   contractMap: new Map([['c1', { punitoryStartDay: 4, punitoryGraceDay: 10, punitoryPercent: 0.006 }]]),
   holidayMap: new Map([[2026, []]]),
   monthlyRecordMap: new Map([['mr5', mr]]),
