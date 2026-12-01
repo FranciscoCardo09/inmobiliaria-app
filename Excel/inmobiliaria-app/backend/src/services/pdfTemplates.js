@@ -1316,7 +1316,7 @@ const generateLiquidacionAllPDF = (dataArray) => {
     // propia) no traen `empresa`/`currency` (ver getLiquidacionesAllContracts) — buscar
     // la primera fila que sí los tenga en vez de asumir que dataArray[0] los trae.
     const rowWithEmpresa = dataArray.find((d) => d.empresa) || dataArray[0];
-    const emp = rowWithEmpresa.empresa;
+    const emp = rowWithEmpresa.empresa || {};
     const currency = rowWithEmpresa.currency;
     const periodo = dataArray[0].periodo;
 

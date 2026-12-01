@@ -406,8 +406,12 @@ const generateLiquidacionAllDOCX = async (dataArray) => {
   const { numeroATexto } = require('../utils/helpers');
   if (dataArray.length === 0) return Buffer.from('');
 
-  const emp = dataArray[0].empresa;
-  const currency = dataArray[0].currency;
+  // Filas que solo cobraron deudas anteriores (sin liquidación propia del mes) no traen
+  // `empresa`/`currency` (ver getLiquidacionesAllContracts); el orden por dirección puede
+  // dejar una primera. Tomar la primera fila que sí los tenga.
+  const rowWithEmpresa = dataArray.find((d) => d.empresa) || dataArray[0];
+  const emp = rowWithEmpresa.empresa || {};
+  const currency = rowWithEmpresa.currency;
   const periodo = dataArray[0].periodo;
 
   const { grandSubtotalAlquileres, grandSubtotalAlquileresPartial, grandSubtotalAlquileresUnpaid, grandTotal, partialCount, unpaidCount } = computeGrandTotals(dataArray);

@@ -164,8 +164,12 @@ const generateLiquidacionHTML = (data) => {
 const generateLiquidacionAllHTML = (dataArray) => {
   if (dataArray.length === 0) return '<html><body><p>Sin datos</p></body></html>';
 
-  const emp = dataArray[0].empresa;
-  const currency = dataArray[0].currency;
+  // Filas que solo cobraron deudas anteriores (sin liquidación propia del mes) no traen
+  // `empresa`/`currency` (ver getLiquidacionesAllContracts); el orden por dirección puede
+  // dejar una primera. Tomar la primera fila que sí los tenga.
+  const rowWithEmpresa = dataArray.find((d) => d.empresa) || dataArray[0];
+  const emp = rowWithEmpresa.empresa || {};
+  const currency = rowWithEmpresa.currency;
   const periodo = dataArray[0].periodo;
   const { grandSubtotalAlquileres, grandSubtotalAlquileresPartial, grandSubtotalAlquileresUnpaid, grandTotal, grandServiciosCobrado, grandPunitoriosCobrado, grandAlquilerCobrado, partialCount, unpaidCount } = computeGrandTotals(dataArray);
 
