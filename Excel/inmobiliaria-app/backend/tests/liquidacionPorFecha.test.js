@@ -19,7 +19,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 
 const {
-  buildPagadoDelMes, calcHonorarios, liquidacionDisplayLines, computeGrandTotalsPorFecha,
+  buildPagadoDelMes, calcHonorarios, liquidacionDisplayLines, liquidacionBox, computeGrandTotalsPorFecha,
 } = require('../src/services/liquidacionPorFecha');
 
 const MONTH_START = new Date(2026, 10, 1); // Noviembre 2026
@@ -196,9 +196,14 @@ describe('Totales y vista', () => {
     assert.deepEqual([t.conCobros, t.sinCobros, t.conDeuda], [1, 1, 1]);
   });
 
-  test('vista: pagos → meses → total → saldo a favor; y deudas aunque no haya pagado', () => {
+  test('vista: recuadro con meses → total → saldo a favor (sin la lista de pagos); deudas aunque no haya pagado', () => {
     const kinds = liquidacionDisplayLines(rows[0]).map((l) => l.kind);
-    assert.deepEqual(kinds, ['contrato', 'seccion', 'pago', 'mes', 'renglon', 'total', 'nota']);
+    // Decisión del usuario (2026-12-04): la lista de pagos va abajo, en "Pagos registrados".
+    assert.deepEqual(kinds, ['contrato', 'seccion', 'mes', 'renglon', 'total', 'nota']);
+    const box = liquidacionBox(rows[0]);
+    assert.equal(box.cobrado, 150000);
+    assert.deepEqual(box.secciones.map((x) => x.titulo), ['Pagos de Noviembre 2026']);
+    assert.ok(!JSON.stringify(box).includes('EFECTIVO'), 'el recuadro no lista los pagos');
     const k2 = liquidacionDisplayLines(rows[1]).map((l) => l.kind);
     assert.deepEqual(k2, ['contrato', 'sinCobros', 'seccion', 'mes', 'renglon', 'debe', 'total']);
   });

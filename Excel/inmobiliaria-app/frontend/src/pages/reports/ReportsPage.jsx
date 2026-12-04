@@ -284,7 +284,7 @@ function LiquidacionTab({ groupId }) {
 
   const allPagos = useMemo(() => {
     const list = []
-    for (const d of visibleData) for (const p of (d.pagos || [])) list.push({ ...p, inquilino: d.inquilino?.nombre })
+    for (const d of visibleData) for (const p of (d.pagos || [])) list.push({ ...p, inquilino: d.inquilino?.nombre, propiedad: d.propiedad?.direccion })
     return list.sort((a, b) => new Date(a.fecha) - new Date(b.fecha))
   }, [visibleData])
 
@@ -423,111 +423,123 @@ function LiquidacionTab({ groupId }) {
               const addr = [data.propiedad.direccion, data.propiedad.piso ? `Piso ${data.propiedad.piso}` : null, data.propiedad.depto].filter(Boolean).join(', ')
               const selState = gastosAMiCargo[data.contractId] || { serviceIds: [], extras: [] }
               const disponibles = data.serviciosDisponibles || []
+              // Recuadro del contrato (mismo diseño que el PDF): encabezado gris claro, secciones
+              // separadas, importes en columna. La lista de pagos NO va acá: va en "Pagos Registrados".
+              const Seccion = ({ titulo, children, first }) => (
+                <div className={`px-4 py-3 ${first ? '' : 'border-t border-base-300'}`}>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-base-content/70 mb-2">{titulo}</p>
+                  {children}
+                </div>
+              )
+              const Grupo = ({ titulo, children }) => (
+                <div className="mb-3 last:mb-1">
+                  <p className="text-sm font-semibold pl-1 pb-0.5 mb-1 border-b border-base-200">{titulo}</p>
+                  {children}
+                </div>
+              )
+              const Total = ({ label, value, deuda }) => (
+                <div className={`flex justify-between pt-2 mt-1 border-t-2 ${deuda ? 'border-error/60 text-error' : 'border-base-content/70'} font-bold text-sm`}>
+                  <span>{label}</span><span className="tabular-nums">{formatCurrency(value)}</span>
+                </div>
+              )
               return (
-                <div key={data.contractId} className={`mb-4 p-4 rounded-lg border ${data.totalAdeudado > 0 ? 'border-error/30' : 'border-base-300'} bg-base-100`}>
-                  <div className="flex justify-between items-start gap-2">
+                <div key={data.contractId} className="mb-5 rounded-xl border border-base-300 overflow-hidden bg-base-100 shadow-sm">
+                  <div className="flex justify-between items-start gap-3 px-4 py-3 bg-base-200/70 border-b border-base-300">
                     <div>
                       <p className="font-semibold">{addr}</p>
                       <p className="text-xs text-base-content/60">{data.inquilino.nombre}</p>
                     </div>
                     <div className="text-right">
-                      <p className="font-bold">{formatCurrency(data.totalCobrado)}</p>
-                      {data.totalAdeudado > 0 && <p className="text-xs text-error">Debe {formatCurrency(data.totalAdeudado)}</p>}
+                      <p className="text-[10px] uppercase tracking-wider text-base-content/60">Cobrado en el mes</p>
+                      <p className="font-bold tabular-nums">{formatCurrency(data.totalCobrado)}</p>
+                      {data.totalAdeudado > 0 && <p className="text-xs text-error tabular-nums">Debe {formatCurrency(data.totalAdeudado)}</p>}
                     </div>
                   </div>
 
-                  {data.porMes.length > 0 ? (
-                    <div className="mt-3">
-                      <p className="text-xs font-semibold uppercase tracking-wide text-base-content/60">Pagos de {data.periodo.label}</p>
-                      <div className="mt-1 mb-2">
-                        {data.pagos.map((p, i) => (
-                          <Linea key={i} indent={8} className="text-base-content/70" label={`${formatDate(p.fecha)} · ${metodoLabel(p.metodo)}`} value={p.monto} />
+                  <Seccion titulo={`Pagos de ${data.periodo.label}`} first>
+                    {data.porMes.length > 0 ? (
+                      <>
+                        {data.porMes.map((m) => (
+                          <Grupo key={`${m.periodYear}-${m.periodMonth}`} titulo={m.periodLabel}>
+                            {m.renglones.map((l, i) => (
+                              <Linea key={i} indent={16} label={l.concepto} value={l.importe} className={l.tipo === 'SALDO_A_FAVOR' ? 'text-base-content/70' : ''} />
+                            ))}
+                          </Grupo>
                         ))}
-                      </div>
-                      {data.porMes.map((m) => (
-                        <div key={`${m.periodYear}-${m.periodMonth}`} className="mb-2">
-                          <p className="text-xs font-semibold pl-2">{m.periodLabel}:</p>
-                          {m.renglones.map((l, i) => (
-                            <Linea key={i} indent={20} label={l.concepto} value={l.importe} className={l.tipo === 'SALDO_A_FAVOR' ? 'text-info' : ''} />
-                          ))}
-                        </div>
-                      ))}
-                      <div className="border-t border-base-300 pt-1 mt-1">
-                        <Linea label="Total cobrado en el mes" value={data.totalCobrado} className="font-bold text-sm" indent={8} />
+                        <Total label="Total cobrado en el mes" value={data.totalCobrado} />
                         {data.saldoAFavorGenerado > 0 && (
-                          <p className="text-[11px] italic text-info pl-2">Saldo a favor {formatCurrency(data.saldoAFavorGenerado)}</p>
+                          <p className="text-[11px] italic text-base-content/60 mt-0.5">Saldo a favor {formatCurrency(data.saldoAFavorGenerado)}</p>
                         )}
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="mt-2 text-xs italic text-base-content/60">Sin cobros en {data.periodo.label}</p>
-                  )}
+                      </>
+                    ) : (
+                      <p className="text-xs italic text-base-content/60 pl-1">Sin cobros en {data.periodo.label}</p>
+                    )}
+                  </Seccion>
 
                   {data.deudas.length > 0 && (
-                    <div className="mt-3 p-2 rounded bg-error/5">
-                      <p className="text-xs font-semibold uppercase tracking-wide text-error">Deudas</p>
+                    <Seccion titulo="Deudas">
                       {data.deudas.map((d) => (
-                        <div key={`${d.periodYear}-${d.periodMonth}`} className="mt-1">
-                          <p className="text-xs font-semibold pl-2">{d.periodLabel}:</p>
+                        <Grupo key={`${d.periodYear}-${d.periodMonth}`} titulo={d.periodLabel}>
                           {d.renglones.map((l, i) => (
-                            <Linea key={i} indent={20} label={l.concepto} value={l.importe} className={l.tipo === 'SALDO_A_FAVOR' ? 'text-info' : ''} />
+                            <Linea key={i} indent={16} label={l.concepto} value={l.importe} />
                           ))}
-                          <Linea indent={20} label="Debe" value={d.debe} className="font-semibold text-error" />
-                        </div>
+                          <div className="flex justify-end"><div className="w-48 border-t border-base-200 mt-0.5" /></div>
+                          <Linea indent={16} label="Debe" value={d.debe} className="font-semibold text-error" />
+                        </Grupo>
                       ))}
-                      <div className="border-t border-error/20 pt-1 mt-1">
-                        <Linea label="Total adeudado" value={data.totalAdeudado} className="font-bold text-sm text-error" indent={8} />
+                      <Total label="Total adeudado" value={data.totalAdeudado} deuda />
+                    </Seccion>
+                  )}
+
+                  <div className="px-4 pb-3">
+                    {!data.sinCobros && honorariosPercent && (
+                      <div className="mt-2 flex items-center gap-2">
+                        <label className="text-xs text-base-content/70 whitespace-nowrap">Descuento alquiler (honorarios):</label>
+                        <input type="number" className="input input-bordered input-xs w-36" placeholder="0" min="0" step="0.01"
+                          value={descuentosAlquiler[data.contractId] || ''}
+                          onChange={(e) => { const val = e.target.value; setDescuentosAlquiler((prev) => ({ ...prev, [data.contractId]: val })) }} />
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {!data.sinCobros && honorariosPercent && (
-                    <div className="mt-2 flex items-center gap-2">
-                      <label className="text-xs text-base-content/70 whitespace-nowrap">Descuento alquiler (honorarios):</label>
-                      <input type="number" className="input input-bordered input-xs w-36" placeholder="0" min="0" step="0.01"
-                        value={descuentosAlquiler[data.contractId] || ''}
-                        onChange={(e) => { const val = e.target.value; setDescuentosAlquiler((prev) => ({ ...prev, [data.contractId]: val })) }} />
-                    </div>
-                  )}
+                    {!data.sinCobros && (
+                      <div className="mt-3 p-3 bg-base-200/60 rounded-lg border border-base-300">
+                        <p className="text-xs font-semibold text-base-content/70 mb-2 uppercase tracking-wide">Gastos a mi cargo</p>
+                        {disponibles.length > 0 && (
+                          <div className="space-y-1 mb-2">
+                            {disponibles.map((svc) => (
+                              <label key={svc.id} className="flex items-center gap-2 cursor-pointer">
+                                <input type="checkbox" className="checkbox checkbox-xs checkbox-primary"
+                                  checked={selState.serviceIds.includes(svc.id)} onChange={() => toggleService(data.contractId, svc.id)} />
+                                <span className="text-xs">{svc.concepto}</span>
+                                <span className="text-xs text-base-content/50 ml-auto">{formatCurrency(svc.importe)}</span>
+                              </label>
+                            ))}
+                          </div>
+                        )}
+                        {selState.extras.map((ex) => (
+                          <div key={ex.id} className="flex items-center gap-2 mt-1">
+                            <input type="text" className="input input-bordered input-xs flex-1" placeholder="Descripción" value={ex.concepto}
+                              onChange={(e) => updateExtra(data.contractId, ex.id, 'concepto', e.target.value)} />
+                            <input type="number" className="input input-bordered input-xs w-28" placeholder="Importe" value={ex.importe}
+                              onChange={(e) => updateExtra(data.contractId, ex.id, 'importe', e.target.value)} min="0" step="0.01" />
+                            <button className="btn btn-xs btn-ghost text-error" onClick={() => removeExtra(data.contractId, ex.id)}>✕</button>
+                          </div>
+                        ))}
+                        <button className="btn btn-xs btn-ghost mt-2 text-primary" onClick={() => addExtra(data.contractId)}>+ Agregar extra</button>
+                      </div>
+                    )}
 
-                  {!data.sinCobros && (
-                    <div className="mt-3 p-3 bg-base-200/60 rounded-lg border border-base-300">
-                      <p className="text-xs font-semibold text-base-content/70 mb-2 uppercase tracking-wide">Gastos a mi cargo</p>
-                      {disponibles.length > 0 && (
-                        <div className="space-y-1 mb-2">
-                          {disponibles.map((svc) => (
-                            <label key={svc.id} className="flex items-center gap-2 cursor-pointer">
-                              <input type="checkbox" className="checkbox checkbox-xs checkbox-primary"
-                                checked={selState.serviceIds.includes(svc.id)} onChange={() => toggleService(data.contractId, svc.id)} />
-                              <span className="text-xs">{svc.concepto}</span>
-                              <span className="text-xs text-base-content/50 ml-auto">{formatCurrency(svc.importe)}</span>
-                            </label>
-                          ))}
-                        </div>
-                      )}
-                      {selState.extras.map((ex) => (
-                        <div key={ex.id} className="flex items-center gap-2 mt-1">
-                          <input type="text" className="input input-bordered input-xs flex-1" placeholder="Descripción" value={ex.concepto}
-                            onChange={(e) => updateExtra(data.contractId, ex.id, 'concepto', e.target.value)} />
-                          <input type="number" className="input input-bordered input-xs w-28" placeholder="Importe" value={ex.importe}
-                            onChange={(e) => updateExtra(data.contractId, ex.id, 'importe', e.target.value)} min="0" step="0.01" />
-                          <button className="btn btn-xs btn-ghost text-error" onClick={() => removeExtra(data.contractId, ex.id)}>✕</button>
-                        </div>
-                      ))}
-                      <button className="btn btn-xs btn-ghost mt-2 text-primary" onClick={() => addExtra(data.contractId)}>+ Agregar extra</button>
-                    </div>
-                  )}
-
-                  {data.honorarios && (
-                    <div className="mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
-                      <p className="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-2">Honorarios</p>
-                      {data.honorarios.porcentaje > 0 && (
-                        <Linea label={`Honorarios ${data.honorarios.porcentaje}% sobre ${formatCurrency(data.honorarios.baseHonorarios)}`} value={data.honorarios.montoAlquiler} />
-                      )}
-                      {(data.honorarios.gastosAMiCargo || []).map((g, gi) => (<Linea key={gi} label={g.concepto} value={g.importe} className="text-base-content/70" />))}
-                      <Linea label="Total honorarios" value={data.honorarios.monto} className="font-bold text-sm" />
-                    </div>
-                  )}
+                    {data.honorarios && (
+                      <div className="mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
+                        <p className="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-2">Honorarios</p>
+                        {data.honorarios.porcentaje > 0 && (
+                          <Linea label={`Honorarios ${data.honorarios.porcentaje}% sobre ${formatCurrency(data.honorarios.baseHonorarios)}`} value={data.honorarios.montoAlquiler} />
+                        )}
+                        {(data.honorarios.gastosAMiCargo || []).map((g, gi) => (<Linea key={gi} label={g.concepto} value={g.importe} className="text-base-content/70" />))}
+                        <Linea label="Total honorarios" value={data.honorarios.monto} className="font-bold text-sm" />
+                      </div>
+                    )}
+                  </div>
                 </div>
               )
             })}
@@ -594,19 +606,20 @@ function LiquidacionTab({ groupId }) {
             <Card title="Pagos Registrados">
               <div className="overflow-x-auto">
                 <table className="table table-xs">
-                  <thead><tr><th>Fecha</th><th>Inquilino</th><th>Medio</th><th className="text-right">Monto</th></tr></thead>
+                  <thead><tr><th>Fecha</th><th>Inquilino</th><th>Propiedad</th><th>Medio</th><th className="text-right">Monto</th></tr></thead>
                   <tbody>
                     {allPagos.map((p, i) => (
                       <tr key={i}>
                         <td>{formatDate(p.fecha)}</td>
                         <td>{p.inquilino}</td>
-                        <td>{p.metodo === 'TRANSFERENCIA' ? 'Transf.' : 'Efectivo'}</td>
+                        <td>{p.propiedad}</td>
+                        <td>{metodoLabel(p.metodo)}</td>
                         <td className="text-right">{formatCurrency(p.monto)}</td>
                       </tr>
                     ))}
                   </tbody>
                   <tfoot>
-                    <tr className="font-semibold"><td colSpan="3">Total pagado</td><td className="text-right">{formatCurrency(totals.grandTotal)}</td></tr>
+                    <tr className="font-semibold"><td colSpan="4">Total pagado</td><td className="text-right">{formatCurrency(totals.grandTotal)}</td></tr>
                   </tfoot>
                 </table>
               </div>

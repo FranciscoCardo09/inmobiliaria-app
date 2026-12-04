@@ -591,40 +591,69 @@ const computeGrandTotalsPorFecha = (rows) => {
 };
 
 /**
- * Las líneas que se MUESTRAN de un contrato, en orden. Fuente única de lo que dibujan el PDF,
- * el Word, el HTML y el Excel (la pantalla arma lo mismo con los mismos campos).
- *   kind: 'contrato' | 'seccion' | 'pago' | 'mes' | 'renglon' | 'subtotal' | 'total' | 'nota' | 'debe' | 'sinCobros'
+ * El RECUADRO de un contrato, tal como se muestra (fuente única de PDF, Word, HTML, Excel y
+ * la pantalla). Decisión del usuario 2026-12-04: la lista de pagos (fecha / medio / monto) NO
+ * va en el recuadro; va abajo, en "Pagos registrados".
+ *   { titulo, subtitulo, cobrado, debe, secciones: [{ titulo, grupos: [{ titulo, lineas, pie }],
+ *     vacio, total: { texto, importe, deuda }, nota: { texto, importe } }], honorarios }
  */
-const liquidacionDisplayLines = (row) => {
-  const out = [];
-  const metodo = (m) => (m === 'TRANSFERENCIA' ? 'Transferencia' : m === 'EFECTIVO' ? 'Efectivo' : (m || ''));
+const liquidacionBox = (row) => {
   const addr = [row.propiedad?.direccion, row.propiedad?.piso ? `Piso ${row.propiedad.piso}` : null, row.propiedad?.depto].filter(Boolean).join(', ');
-  out.push({ kind: 'contrato', text: addr, sub: row.inquilino?.nombre || '', importe: row.totalCobrado });
+  const secciones = [];
   if (row.porMes.length) {
-    out.push({ kind: 'seccion', text: `Pagos de ${row.periodo.label}` });
-    for (const p of row.pagos) out.push({ kind: 'pago', fecha: p.fecha, text: metodo(p.metodo), importe: p.monto });
-    for (const m of row.porMes) {
-      out.push({ kind: 'mes', text: m.periodLabel });
-      for (const l of m.renglones) out.push({ kind: 'renglon', text: l.concepto, importe: l.importe, tipo: l.tipo });
-    }
-    out.push({ kind: 'total', text: 'Total cobrado en el mes', importe: row.totalCobrado });
-    if (row.saldoAFavorGenerado > 0.005) out.push({ kind: 'nota', text: 'Saldo a favor', importe: row.saldoAFavorGenerado });
+    secciones.push({
+      titulo: `Pagos de ${row.periodo.label}`,
+      grupos: row.porMes.map((m) => ({
+        titulo: m.periodLabel,
+        lineas: m.renglones.map((l) => ({ concepto: l.concepto, importe: l.importe, tipo: l.tipo })),
+      })),
+      total: { texto: 'Total cobrado en el mes', importe: row.totalCobrado },
+      nota: row.saldoAFavorGenerado > 0.005 ? { texto: 'Saldo a favor', importe: row.saldoAFavorGenerado } : null,
+    });
   } else {
-    out.push({ kind: 'sinCobros', text: `Sin cobros en ${row.periodo.label}` });
+    secciones.push({ titulo: `Pagos de ${row.periodo.label}`, grupos: [], vacio: `Sin cobros en ${row.periodo.label}` });
   }
   if (row.deudas.length) {
-    out.push({ kind: 'seccion', text: 'Deudas' });
-    for (const d of row.deudas) {
-      out.push({ kind: 'mes', text: d.periodLabel });
-      for (const l of d.renglones) out.push({ kind: 'renglon', text: l.concepto, importe: l.importe, tipo: l.tipo });
-      out.push({ kind: 'debe', text: 'Debe', importe: d.debe });
+    secciones.push({
+      titulo: 'Deudas',
+      grupos: row.deudas.map((d) => ({
+        titulo: d.periodLabel,
+        lineas: d.renglones.map((l) => ({ concepto: l.concepto, importe: l.importe, tipo: l.tipo })),
+        pie: { texto: 'Debe', importe: d.debe },
+      })),
+      total: { texto: 'Total adeudado', importe: row.totalAdeudado, deuda: true },
+    });
+  }
+  return {
+    titulo: addr,
+    subtitulo: row.inquilino?.nombre || '',
+    cobrado: row.totalCobrado,
+    debe: row.totalAdeudado || 0,
+    secciones,
+    honorarios: row.honorarios || null,
+  };
+};
+
+/** Versión plana del recuadro (Excel "Detalle" y tests). Sin la lista de pagos. */
+const liquidacionDisplayLines = (row) => {
+  const box = liquidacionBox(row);
+  const out = [{ kind: 'contrato', text: box.titulo, sub: box.subtitulo, importe: box.cobrado }];
+  for (const sec of box.secciones) {
+    if (sec.vacio) { out.push({ kind: 'sinCobros', text: sec.vacio }); continue; }
+    out.push({ kind: 'seccion', text: sec.titulo });
+    for (const g of sec.grupos) {
+      out.push({ kind: 'mes', text: g.titulo });
+      for (const l of g.lineas) out.push({ kind: 'renglon', text: l.concepto, importe: l.importe, tipo: l.tipo });
+      if (g.pie) out.push({ kind: 'debe', text: g.pie.texto, importe: g.pie.importe });
     }
-    out.push({ kind: 'total', text: 'Total adeudado', importe: row.totalAdeudado, deuda: true });
+    out.push({ kind: 'total', text: sec.total.texto, importe: sec.total.importe, deuda: !!sec.total.deuda });
+    if (sec.nota) out.push({ kind: 'nota', text: sec.nota.texto, importe: sec.nota.importe });
   }
   return out;
 };
 
 module.exports = {
+  liquidacionBox,
   liquidacionDisplayLines,
   getPagosDelMes, getLiquidacionPorFecha, computeGrandTotalsPorFecha,
   buildPagadoDelMes, buildDeudaDelMes, calcHonorarios, monthRange, MONTH_NAMES,
