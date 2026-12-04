@@ -187,16 +187,18 @@ async function saltoDeCierreEsperado(v, closeDate) {
 // ─── Operaciones con su invariante ───────────────────────────────────────────────────────
 
 /** Paga P (o "lo que debe" si amount es 'todo') al mes m del contrato, el día d. */
-async function pagar(key, m, d, amount, method = 'TRANSFERENCIA', tag = '') {
-  setNow(m, d);
+async function pagar(key, m, d, amount, method = 'TRANSFERENCIA', tag = '', payMonth = m) {
+  // m = mes de origen (el que se paga); payMonth = mes de la FECHA del pago (para pagar una
+  // deuda vieja en un mes posterior).
+  setNow(payMonth, d);
   const v = await view(key, m);
   const P = amount === 'todo' ? v.owed : r2(typeof amount === 'function' ? amount(v.owed) : amount);
   if (P <= 0) return null;
   let tx = null;
   if (v.openDebt) {
-    await payDebt(v.debtId, P, ymd(m, d), method);
+    await payDebt(v.debtId, P, ymd(payMonth, d), method);
   } else {
-    const res = await registerPayment(G.id, v.r.id, { paymentDate: ymd(m, d), amount: P, paymentMethod: method });
+    const res = await registerPayment(G.id, v.r.id, { paymentDate: ymd(payMonth, d), amount: P, paymentMethod: method });
     tx = res.transaction;
   }
   await flush();
@@ -436,25 +438,25 @@ async function main() {
     if (m === 1) await pagar('C9', 1, 9, 'todo');
     if (m === 4) {
       // Abril: paga la mitad de la deuda de febrero (la más vieja).
-      await pagar('C9', 2, 15, (o) => o * 0.5, 'TRANSFERENCIA', '(deuda feb, parcial)');
+      await pagar('C9', 2, 15, (o) => o * 0.5, 'TRANSFERENCIA', '(deuda feb, parcial)', 4);
       await moraEntre('C9', 2, 16, 25, 4);
     }
     if (m === 5) await pagarVarios('C9', [2, 3, 4], 5, 12, (o) => o - 60000);
     if (m === 7) {
-      await pagar('C9', 5, 5, (o) => o * 0.4, 'EFECTIVO', '(deuda may 1/3)');
-      await pagar('C9', 6, 5, 'todo', 'EFECTIVO', '(deuda jun completa)').catch((e) => console.log(`  (orden: ${e.message})`));
-      await pagar('C9', 5, 14, (o) => o * 0.5, 'TRANSFERENCIA', '(deuda may 2/3)');
+      await pagar('C9', 5, 5, (o) => o * 0.4, 'EFECTIVO', '(deuda may 1/3)', 7);
+      await pagar('C9', 6, 5, 'todo', 'EFECTIVO', '(deuda jun completa)', 7).catch((e) => console.log(`  (orden, esperado: ${e.message})`));
+      await pagar('C9', 5, 14, (o) => o * 0.5, 'TRANSFERENCIA', '(deuda may 2/3)', 7);
       await moraEntre('C9', 5, 15, 26, 7);
-      await pagar('C9', 5, 27, 'todo', 'TRANSFERENCIA', '(deuda may 3/3)');
-      await pagar('C9', 6, 27, 'todo', 'TRANSFERENCIA', '(deuda jun)');
+      await pagar('C9', 5, 27, 'todo', 'EFECTIVO', '(deuda may 3/3)', 7);
+      await pagar('C9', 6, 27, 'todo', 'EFECTIVO', '(deuda jun, mismo día)', 7);
       await pagar('C9', 7, 28, 'todo', 'TRANSFERENCIA', '(julio)');
     }
     // Noviembre: primero salda la deuda de octubre (octubre pagó la mitad), después noviembre.
     if (m === 11) {
       await moraEntre('C9', 10, 3, 9, 11);
-      await pagar('C9', 10, 10, 'todo', 'TRANSFERENCIA', '(deuda oct)');
+      await pagar('C9', 10, 10, 'todo', 'TRANSFERENCIA', '(deuda oct)', 11);
     }
-    if (m >= 8 && m <= 11) await pagar('C9', m, m % 2 ? 25 : 12, m === 10 ? (o) => o * 0.5 : 'todo');
+    if (m >= 8 && m <= 11) await pagar('C9', m, m % 2 ? 25 : 12, m === 10 || m === 11 ? (o) => o * 0.5 : 'todo');
     // C10: saldo a favor, servicios borrados y recargados, pago anulado, IVA a mitad de mes.
     if (m === 1) await pagar('C10', 1, 5, 300000, 'TRANSFERENCIA', '(sobrepago grande)');
     if (m === 2) { svcC10.agua = await servicio('C10', 2, 12, 'AGUA', 15000); }
@@ -482,7 +484,8 @@ async function main() {
     if (m >= 6) await pagar('C10', m, m % 2 ? 6 : 17, 'todo');
 
     // Fin de mes: mora de los que deben, auditoría.
-    await moraEntre('C9', m, 20, lastDay(m));
+    // Ventana sin novedades: C9 paga el 25 en los meses impares (ago–nov).
+    await moraEntre('C9', m, m >= 8 && m <= 11 && m % 2 ? 26 : 20, lastDay(m));
     await auditar(m);
   }
 

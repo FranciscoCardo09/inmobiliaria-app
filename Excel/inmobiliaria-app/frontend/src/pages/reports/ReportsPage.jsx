@@ -161,6 +161,7 @@ function computeHonorariosLocal(data, gastosState, honPct, descuentosAlquilerSta
   const base = Math.max(0, Math.round((alquiler + (data.cobrado?.punitorios || 0) - descuentoManual) * 100) / 100)
   const montoAlquiler = Math.round(base * pct / 100 * 100) / 100
   const totalGastos = gastosItems.reduce((s, g) => s + g.importe, 0)
+  if (montoAlquiler + totalGastos <= 0.005 && gastosItems.length === 0) return null
   return { porcentaje: pct, baseHonorarios: base, montoAlquiler, gastosAMiCargo: gastosItems, totalGastos, monto: montoAlquiler + totalGastos }
 }
 

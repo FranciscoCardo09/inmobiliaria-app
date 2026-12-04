@@ -104,7 +104,7 @@ const generateLiquidacionAllPDF = (rows) => {
             doc.font(F.r).fontSize(8.5).fillColor(C.medium).text(ln.sub, L, y, { width: W - 120 }); y += 14;
             break;
           case 'seccion':
-            ensure(20);
+            ensure(64); // la sección ("Pagos de…", "Deudas") no queda sola al pie de la página
             doc.font(F.b).fontSize(8).fillColor(C.dark).text(ln.text.toUpperCase(), L + 6, y, { characterSpacing: 0.5 }); y += 12;
             break;
           case 'pago':
@@ -113,7 +113,7 @@ const generateLiquidacionAllPDF = (rows) => {
             amountCol(fmt(ln.importe, currency), y); y += 11;
             break;
           case 'mes':
-            ensure(24);
+            ensure(48); // que el título del mes no quede solo al pie de la página
             y += 2; doc.font(F.b).fontSize(9).fillColor(C.black).text(`${ln.text}:`, L + 14, y); y += 12;
             break;
           case 'renglon':

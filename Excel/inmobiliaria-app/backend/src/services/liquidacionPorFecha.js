@@ -333,10 +333,11 @@ const buildDeudaDelMes = async (record, contract, holidays, debtPreloaded, { isP
   const rem = { services: cov.remaining.services.map((s) => ({ ...s })), rent: cov.remaining.rent, iva: cov.remaining.iva };
   const credit = Math.max(record.previousBalance || 0, 0);
   const { left: creditLeft } = applyCascade({ services: rem.services.map((s) => ({ ...s })), rent: rem.rent, iva: rem.iva }, credit);
+  // Mismo orden que en "Pagos": alquiler, servicios, IVA, punitorios.
+  add(alquilerLabel(contract, record), rem.rent, 'ALQUILER');
   for (const sv of rem.services) {
     if (sv.amount > 0.005) add(sv.service ? formatServiceLabel(sv.service) : sv.name, sv.amount, 'SERVICIO');
   }
-  add(alquilerLabel(contract, record), rem.rent, 'ALQUILER');
   add('IVA 21%', rem.iva, 'IVA');
   const punPaid = round2((record.transactions || []).reduce((s, t) => s + (t.punitoryForgiven ? 0 : (t.concepts || []).filter((c) => c.type === 'PUNITORIOS').reduce((a, c) => a + c.amount, 0)), 0));
   const punOwed = round2(Math.max((f.totalPunitoriosHistoricos || 0) - punPaid, 0));
@@ -380,6 +381,7 @@ const calcHonorarios = (row, { honorariosPercent, descuentoManual, gastos } = {}
   const montoAlquiler = round2(base * pct / 100);
   const totalGastos = round2(items.reduce((s, g) => s + g.importe, 0));
   const monto = round2(montoAlquiler + totalGastos);
+  if (monto <= 0.005 && !items.length) return null; // nada que liquidar (p. ej. mes sólo de servicios)
   return { porcentaje: pct, baseHonorarios: base, montoAlquiler, gastosAMiCargo: items, totalGastos, monto, montoEnLetras: numeroATexto(monto), descuentoManual: manual };
 };
 
