@@ -72,6 +72,15 @@ test('A-03 (cobro): con pago parcial, la base incluye servicios+IVA impagos (sal
       contract: { id: 'c1', punitoryStartDay: 10, punitoryGraceDay: 10, punitoryPercent: 0.006, rescindedAt: null },
     },
   });
+  // El pago parcial previo tiene que existir como recibo: desde 2026-12-04 el cobro lee lo ya
+  // pagado de los RECIBOS (amountPaid es derivado y puede estar viejo — caso Dávila).
+  await prisma.paymentTransaction.create({
+    data: {
+      id: 'tx-prev-a03', groupId: 'g1', monthlyRecordId: 'mr-1',
+      paymentDate: new Date(2026, 6, 5, 12, 0, 0), amount: 10000, punitoryForgiven: false,
+      concepts: [{ type: 'ALQUILER', amount: 10000 }],
+    },
+  });
 
   await svc.registerPayment('g1', 'mr-1', {
     paymentDate: '2026-07-20',
@@ -132,6 +141,15 @@ test('2026-07-14: cobro con alquiler ya cubierto pero punitorio pendiente compon
       paymentDate: new Date(2026, 6, 14, 12, 0, 0), amount: 300000,
       punitoryForgiven: false,
       concepts: [{ type: 'ALQUILER', amount: 300000 }], // este pago NO tocó punitorios
+    },
+  });
+  // amountPaid = 400.000 ⇒ los recibos anteriores suman 400.000 (el cobro los lee de ahí).
+  await prisma.paymentTransaction.create({
+    data: {
+      id: 'tx-prev-0', groupId: 'g1', monthlyRecordId: 'mr-c07',
+      paymentDate: new Date(2026, 6, 10, 12, 0, 0), amount: 100000,
+      punitoryForgiven: false,
+      concepts: [{ type: 'ALQUILER', amount: 100000 }],
     },
   });
 

@@ -49,7 +49,15 @@ const parseLocalDate = (dateStr) => {
  * Calcular imputación de pagos parciales: servicios primero, luego alquiler.
  * Retorna cuánto queda impago de alquiler.
  */
-function calculateImputation(monthlyRecord) {
+function calculateImputation(monthlyRecord, { transactions } = {}) {
+  // P3 (auditoría 2026-12-04): con los recibos PREVIOS AL CIERRE a mano, lo impago de cada
+  // concepto sale de sus conceptos reales (`computeCoverage`, la misma fuente que el cobro),
+  // no de re-repartir el efectivo en otro orden. Antes el cobro iba servicios → alquiler → IVA
+  // y esto servicios → IVA → alquiler: un mes con IVA pagado en parte nacía como Deuda de
+  // ALQUILER (el recibo decía que el alquiler estaba pago) y un servicio cargado después del
+  // pago se cobraba dos veces como alquiler.
+  const viaConcepts = imputationFromConcepts(monthlyRecord, transactions);
+  if (viaConcepts) return viaConcepts;
   const rentAmount = monthlyRecord.rentAmount || 0;
   const servicesTotal = monthlyRecord.servicesTotal || 0;
   const punitoryAmount = monthlyRecord.punitoryAmount || 0;
@@ -86,6 +94,69 @@ function calculateImputation(monthlyRecord) {
     servicesCovered,
     ivaCovered,
     rentCovered,
+    punitoryCovered,
+    unpaidRent,
+    unpaidIva,
+    unpaidServices,
+    unpaidPunitory,
+    totalOriginal: round2(rentAmount + servicesTotal + punitoryAmount + ivaAmount),
+    totalUnpaid: round2(unpaidRent + unpaidPunitory + unpaidServices),
+  };
+}
+
+/**
+ * Imputación para una Deuda que YA EXISTE y cuya mora guardada (`accumulatedPunitory`) no se va
+ * a recalcular acá (auto-ajuste de lectura, sync de servicios, recálculo con pagos propios).
+ *
+ * Los dos criterios (recibos reales vs. reparto del efectivo) dan el MISMO total; difieren sólo
+ * en dónde cae la mora cobrada antes del cierre: en los recibos es mora pagada, en el reparto
+ * viejo era plata que cubrió servicios. La mora guardada en la Deuda se calculó con uno de los
+ * dos: mezclar el reparto de uno con la mora del otro cobraría esa mora dos veces (Yocsina
+ * jul-2026: +$10.457). Por eso:
+ *   - si los dos criterios coinciden en la mora (casi todas las deudas), se usan los recibos;
+ *   - si no, el criterio que coincide con lo guardado; si ninguno coincide, el de siempre.
+ */
+function imputationForExistingDebt(record, transactions, debt) {
+  const fromConcepts = calculateImputation(record, { transactions });
+  const legacy = calculateImputation(record);
+  if (Math.abs(fromConcepts.unpaidPunitory - legacy.unpaidPunitory) <= 0.5) return fromConcepts;
+  const matchesStored = (imp) => Math.abs(imp.unpaidRent - (debt.unpaidRentAmount || 0)) <= 1
+    && Math.abs(imp.unpaidServices - (debt.unpaidServicesAmount || 0)) <= 1;
+  return matchesStored(fromConcepts) ? fromConcepts : legacy;
+}
+
+/**
+ * Versión de `calculateImputation` que lee los recibos. Devuelve null (y se usa el reparto
+ * del efectivo de siempre) si no hay recibos con conceptos o si los servicios cargados no
+ * explican `servicesTotal` (objetos armados a mano, sin `services`).
+ */
+function imputationFromConcepts(monthlyRecord, transactions) {
+  if (!Array.isArray(transactions) || !transactions.length) return null;
+  if (!transactions.every((t) => Array.isArray(t.concepts))) return null;
+  if (!Array.isArray(monthlyRecord.services)) return null;
+  const { computeCoverage, DISCOUNT_CATS } = require('../utils/paymentCoverage');
+  const svcNet = monthlyRecord.services.reduce((acc, sv) => (
+    acc + (DISCOUNT_CATS.has(sv.conceptType?.category) ? -Math.abs(sv.amount || 0) : (sv.amount || 0))
+  ), 0);
+  if (Math.abs(svcNet - (monthlyRecord.servicesTotal || 0)) > 1) return null;
+  if (monthlyRecord.services.some((sv) => !sv.conceptType?.name)) return null;
+
+  const rentAmount = monthlyRecord.rentAmount || 0;
+  const servicesTotal = monthlyRecord.servicesTotal || 0;
+  const ivaAmount = monthlyRecord.ivaAmount || 0;
+  const punitoryAmount = monthlyRecord.punitoryAmount || 0;
+  const cov = computeCoverage(monthlyRecord, transactions, { iva: ivaAmount });
+  const unpaidRent = round2(cov.remaining.rent);
+  const unpaidIva = round2(cov.remaining.iva);
+  const unpaidServicesOnly = round2(cov.remaining.servicesTotal);
+  // Mora: la que cobraron los recibos, más la plata que sobró después de cubrir todo.
+  const punitoryCovered = round2(Math.min(cov.paid.pun + cov.excessLeft, punitoryAmount));
+  const unpaidPunitory = round2(punitoryAmount - punitoryCovered);
+  const unpaidServices = round2(unpaidServicesOnly + unpaidIva);
+  return {
+    servicesCovered: round2(Math.max(servicesTotal, 0) - unpaidServicesOnly),
+    ivaCovered: round2(ivaAmount - unpaidIva),
+    rentCovered: round2(rentAmount - unpaidRent),
     punitoryCovered,
     unpaidRent,
     unpaidIva,
@@ -246,7 +317,10 @@ const computeDebtDraft = async (monthlyRecord, contract) => {
     punitoryAmount: currentPunitoryAmount,
   };
 
-  const { unpaidRent, unpaidPunitory, unpaidServices, totalOriginal, totalUnpaid } = calculateImputation(recordWithCurrentPunitorios);
+  // Todos los recibos del mes son previos al cierre (la Deuda todavía no existe).
+  const { unpaidRent, unpaidPunitory, unpaidServices, totalOriginal, totalUnpaid } = calculateImputation(
+    recordWithCurrentPunitorios, { transactions: sortedTxs },
+  );
 
   // Saldo a favor del mes anterior: se aplica al TOTAL (no a la base de punitorios).
   // unpaidRent/unpaidServices/unpaidPunitory ya están calculados con la base completa
@@ -415,7 +489,8 @@ const preloadDebtDependencies = async (debts) => {
       select: {
         id: true, servicesTotal: true, ivaAmount: true, rentAmount: true, amountPaid: true, punitoryAmount: true, previousBalance: true,
         // `preClosePaid` separa los pagos previos al cierre de los espejos de pagos de deuda.
-        transactions: { select: { amount: true, createdAt: true } },
+        transactions: { select: { amount: true, createdAt: true, punitoryForgiven: true, concepts: { select: { type: true, amount: true } } } },
+        services: { select: { amount: true, conceptType: { select: { name: true, category: true } } } },
       },
     }) : Promise.resolve([]),
     ...years.map(year => getHolidaysForYear(year)),
@@ -454,12 +529,24 @@ const calculateDebtPunitory = async (debt, paymentDate = getTodayLocalString(), 
     if (!mr) {
       mr = await db.monthlyRecord.findUnique({
         where: { id: debt.monthlyRecordId },
-        select: { servicesTotal: true, ivaAmount: true, rentAmount: true, amountPaid: true, punitoryAmount: true, previousBalance: true },
+        select: {
+          servicesTotal: true, ivaAmount: true, rentAmount: true, amountPaid: true, punitoryAmount: true, previousBalance: true,
+          transactions: { select: { amount: true, createdAt: true, punitoryForgiven: true, concepts: { select: { type: true, amount: true } } } },
+          services: { select: { amount: true, conceptType: { select: { name: true, category: true } } } },
+        },
       });
     }
     
     if (mr) {
-      const imputation = calculateImputation({ ...mr, amountPaid: await preClosePaid(db, debt, mr) });
+      // Mismos recibos previos al cierre que usó la creación de la Deuda (P3): si no, este
+      // auto-ajuste "corregía" lo impago de vuelta al reparto del efectivo en cada lectura.
+      const cutoffTs = debt.createdAt ? new Date(debt.createdAt).getTime() : Infinity;
+      const preCloseTxs = Array.isArray(mr.transactions)
+        ? mr.transactions.filter((t) => !t.createdAt || new Date(t.createdAt).getTime() < cutoffTs)
+        : undefined;
+      const imputation = imputationForExistingDebt(
+        { ...mr, amountPaid: await preClosePaid(db, debt, mr) }, preCloseTxs, debt,
+      );
       const correctUnpaidServices = imputation.unpaidServices;
       const correctUnpaidRent = imputation.unpaidRent;
       // Bug (2026-07-16): NO se usa imputation.unpaidPunitory para corregir
@@ -842,6 +929,22 @@ const payDebt = async (debtId, amount, paymentDate, paymentMethod = 'EFECTIVO', 
       where: { id: debtId },
       include: { payments: true },
     });
+
+    // P5 (auditoría 2026-12-04, regla confirmada 2026-10-20): un pago con fecha ANTERIOR a otro
+    // ya cargado de esta deuda se bloquea, igual que en el mes. Antes se aceptaba y movía
+    // `lastPaymentDate` hacia atrás: el tramo de mora entre las dos fechas se volvía a devengar.
+    if (debt && (debt.payments || []).length) {
+      const newDay = String(paymentDate).slice(0, 10);
+      const last = debt.payments.reduce((a, p) => (new Date(p.paymentDate) > new Date(a.paymentDate) ? p : a));
+      const lastDay = new Date(last.paymentDate).toISOString().slice(0, 10);
+      if (newDay < lastDay) {
+        const [ly, lm, ld] = lastDay.split('-');
+        throw Object.assign(new Error(
+          `La fecha es anterior al último pago de esta deuda (${ld}/${lm}/${ly}). `
+          + 'Anulá ese pago y cargalos en orden de fecha.'
+        ), { code: 'PAYMENT_BLOCKED' });
+      }
+    }
     if (!debt) throw new Error('Deuda no encontrada');
     if (debt.status === 'PAID') throw new Error('Esta deuda ya está pagada');
 
@@ -2151,7 +2254,10 @@ const recalculateDebtFromMonthlyRecord = async (debtId, monthlyRecordId, db = pr
 
   const rawRecord = await db.monthlyRecord.findUnique({
     where: { id: monthlyRecordId },
-    include: { transactions: { include: { concepts: { select: { type: true, amount: true } } } } },
+    include: {
+      transactions: { include: { concepts: { select: { type: true, amount: true } } } },
+      services: { include: { conceptType: { select: { name: true, category: true } } } },
+    },
   });
 
   if (!rawRecord) {
@@ -2256,7 +2362,11 @@ const recalculateDebtFromMonthlyRecord = async (debtId, monthlyRecordId, db = pr
   // Recalcular unpaidRent y unpaidServices basado en el estado actual del MonthlyRecord
   // (con el punitorio recién recalculado inyectado, mismo patrón que createDebtFromMonthlyRecord).
   const recordWithCurrentPunitorios = { ...monthlyRecord, punitoryAmount: accumulatedPunitory };
-  const { unpaidRent, unpaidPunitory, unpaidServices, totalOriginal } = calculateImputation(recordWithCurrentPunitorios);
+  // Sin pagos propios se recalculan juntos el reparto y la mora (siempre con los recibos).
+  // Con pagos propios la mora de entrada es la guardada: mismo criterio con que se creó.
+  const { unpaidRent, unpaidPunitory, unpaidServices, totalOriginal } = (debt.amountPaid || 0) === 0
+    ? calculateImputation(recordWithCurrentPunitorios, { transactions: preCloseTxs })
+    : imputationForExistingDebt(recordWithCurrentPunitorios, preCloseTxs, debt);
 
   const totalBase = unpaidRent + unpaidServices;
   // currentTotal (CON punitorios y saldo a favor aplicado) es la fuente de verdad para
@@ -2376,10 +2486,16 @@ const syncDebtServicesFromRecord = async (monthlyRecordId) => {
     select: {
       rentAmount: true, includeIva: true, amountPaid: true,
       punitoryAmount: true, previousBalance: true,
-      services: { select: { amount: true, conceptType: { select: { category: true } } } },
+      services: { select: { amount: true, conceptType: { select: { name: true, category: true } } } },
+      transactions: {
+        select: { amount: true, createdAt: true, paymentDate: true, punitoryForgiven: true, concepts: { select: { type: true, amount: true } } },
+      },
     },
   });
   if (!record) return null;
+  // Recibos previos al cierre (los posteriores son espejo de los pagos de la deuda).
+  const preCloseTxs = (record.transactions || [])
+    .filter((t) => new Date(t.createdAt).getTime() < new Date(debt.createdAt).getTime());
 
   // servicesTotal NETO — mismo criterio que _recalculateCore: descuentos/bonificaciones restan
   let servicesTotal = 0;
@@ -2411,14 +2527,15 @@ const syncDebtServicesFromRecord = async (monthlyRecordId) => {
   // SÍ debe netear acá: es lo pagado ANTES de cerrar el mes (congelado al crear la
   // deuda, nunca tocado por payDebt), la misma base que usó calculateImputation en
   // ese momento.
-  const { unpaidRent, unpaidServices } = calculateImputation({
+  const { unpaidRent, unpaidServices } = imputationForExistingDebt({
     rentAmount: record.rentAmount,
     servicesTotal,
     ivaAmount,
     punitoryAmount: record.punitoryAmount || 0,
     amountPaid: debt.previousRecordPayment || 0,
     previousBalance: Math.max(record.previousBalance || 0, 0),
-  });
+    services: record.services,
+  }, preCloseTxs, debt);
 
   // Con pagos propios el alquiler impago no se toca (ver docblock): se conserva el
   // almacenado y sólo se sincronizan los servicios.

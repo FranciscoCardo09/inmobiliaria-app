@@ -30,7 +30,7 @@ const periodKey = (p) => p.periodYear * 12 + p.periodMonth;
 // Mismo `include` que usa `closeMonth`: es lo que necesita `computeDebtDraft`.
 const RECORD_INCLUDE = {
   contract: true,
-  services: { include: { conceptType: { select: { category: true } } } },
+  services: { include: { conceptType: { select: { name: true, category: true } } } },
   transactions: {
     orderBy: [{ paymentDate: 'asc' }, { createdAt: 'asc' }],
     include: { concepts: { select: { type: true, amount: true } } },

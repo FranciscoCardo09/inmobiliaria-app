@@ -223,7 +223,9 @@ const closeMonth = async (groupId, month, year) => {
       contract: true,
       services: {
         include: {
-          conceptType: { select: { category: true } },
+          // `name` hace falta para leer lo cubierto de cada servicio en los recibos (P3); el
+          // preview del cierre ya lo traía, así que preview y cierre podían diferir.
+          conceptType: { select: { name: true, label: true, category: true } },
         },
       },
       transactions: { orderBy: [{ paymentDate: 'asc' }, { createdAt: 'asc' }], include: { concepts: { select: { type: true, amount: true } } } },

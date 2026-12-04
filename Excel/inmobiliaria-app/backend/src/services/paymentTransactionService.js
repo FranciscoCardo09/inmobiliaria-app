@@ -1,6 +1,7 @@
 // Payment Transaction Service - Register and manage payment transactions
 const { calculatePunitoryV2, getHolidaysForYear, round2, computePunitoryBase, computeLiveRecordPunitory, creditPaidFrozenPunitory } = require('../utils/punitory');
 const { formatServiceLabel } = require('../utils/serviceLabel');
+const { computeCoverage, applyCascade } = require('../utils/paymentCoverage');
 const { sumPunitoryConcepts } = require('../utils/helpers');
 const { recalculateMonthlyRecord, recalculateMultipleRecords } = require('./monthlyRecordService');
 const { canPayCurrentMonth, ensureDebtsForContractChain } = require('./debtService');
@@ -219,7 +220,6 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   // Calculate punitorios for this payment date
   // Payments cover services first, then rent. Punitorios only apply to unpaid rent.
   const holidays = await getHolidaysForYear(record.periodYear);
-  const amountPaidSoFar = record.amountPaid || 0;
   const servicesTotal = record.servicesTotal || 0;
   const prevBalance = record.previousBalance || 0;
   // El saldo a favor cuenta como crédito junto con los pagos previos (`alreadyPaid` más
@@ -233,9 +233,12 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   // (auditoría 2026-10-20, Falco Sánchez nov: −$76.302).
   const priorTxs = await tx.paymentTransaction.findMany({
     where: { monthlyRecordId },
-    select: { punitoryForgiven: true, concepts: { select: { type: true, amount: true } } },
+    select: { amount: true, punitoryForgiven: true, concepts: { select: { type: true, amount: true } } },
   });
   const priorPunitoryPaid = sumPunitoryConcepts(priorTxs);
+  // Lo ya cobrado sale de los RECIBOS, no de `record.amountPaid` (campo derivado que puede
+  // estar viejo: caso Dávila jun-2026, un pago completo quedó casi todo como SOBREPAGO).
+  const amountPaidSoFar = round2(priorTxs.reduce((s, t) => s + (t.amount || 0), 0));
   const cashOnChargesSoFar = round2(Math.max(amountPaidSoFar - priorPunitoryPaid, 0));
 
   // Base ÚNICA de punitorios (A-03, utils/punitory.js#computePunitoryBase):
@@ -261,10 +264,13 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
     appliedCredit: prevBalance,
   });
 
-  // Get last payment date for this record (if partial payment was made)
+  // Get last payment date for this record (if partial payment was made).
+  // Desempate por `createdAt` (P2): con varios pagos el MISMO día, el "último" tiene que ser el
+  // último cargado — el que dejó `record.punitoryAmount` congelado — igual que
+  // `assertPaymentAllowed`. Ordenando sólo por fecha, Postgres devolvía cualquiera de ellos.
   const lastTransaction = await tx.paymentTransaction.findFirst({
     where: { monthlyRecordId },
-    orderBy: { paymentDate: 'desc' },
+    orderBy: [{ paymentDate: 'desc' }, { createdAt: 'desc' }],
     select: {
       paymentDate: true,
       punitoryForgiven: true,
@@ -333,50 +339,24 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   // servicios → alquiler → punitorios; luego ESTE pago cubre lo que reste en ese mismo orden.
   const concepts = [];
   const paymentAmount = parseFloat(amount);
-  // Créditos que cubren cargos: efectivo previo SIN la mora que ya pagó, más el saldo a favor
-  // SIN la mora que pagó el crédito (`creditPaidPunitory`).
-  const alreadyPaid = round2(Math.max(cashOnChargesSoFar + prevBalance - creditPaidPunitory, 0));
-
-  // Servicios BRUTOS y descuentos POR SEPARADO. `record.servicesTotal` viene NETO, y
-  // usarlo como presupuesto de servicios era el bug (2026-08-28): el descuento entraba dos
-  // veces, una achicando el balde de servicios y otra como línea negativa del recibo.
-  //   - descuento MENOR que los servicios: el balde no alcanzaba para todos los servicios
-  //     reales, así que el último quedaba SIN concepto propio (desaparecía del recibo) y el
-  //     alquiler cobrado quedaba inflado.
-  //   - descuento MAYOR que los servicios: el balde daba 0, el bloque de conceptos se
-  //     salteaba entero y TODO el pago se etiquetaba ALQUILER, con los impuestos reales
-  //     viajando escondidos adentro. Caso Godoy (julio/agosto 2026): base de honorarios
-  //     300.000 en vez de 262.503 en un pago parcial, y `paidServicios` = 0 en Liquidación.
-  let grossServices = 0;
-  let discountTotal = 0;
-  for (const s of record.services || []) {
-    const cat = s.conceptType?.category;
-    if (cat === 'DESCUENTO' || cat === 'BONIFICACION') discountTotal += Math.abs(s.amount);
-    else grossServices += s.amount;
-  }
-
-  // El descuento se imputa contra el ALQUILER — misma regla que honorarios
-  // (`reportDataService`: DESCUENTO reduce la base del alquiler, no la de servicios). El
-  // sobrante cae a IVA y después a servicios, así el TOTAL adeudado no cambia: era
-  // `rent + (bruto − descuento) + iva` y pasa a ser `(rent − descuento) + bruto + iva`.
-  let pendingDiscount = discountTotal;
-  const rentOwedNet = round2(Math.max(record.rentAmount - pendingDiscount, 0));
-  pendingDiscount = round2(Math.max(pendingDiscount - record.rentAmount, 0));
-  const ivaOwedNet = round2(Math.max(ivaForPunitory - pendingDiscount, 0));
-  pendingDiscount = round2(Math.max(pendingDiscount - ivaForPunitory, 0));
-  const servicesOwedNet = round2(Math.max(grossServices - pendingDiscount, 0));
-
-  // Cuánto falta de cada concepto ANTES de este pago (descontando créditos previos).
-  // Los créditos se imputan en el mismo orden que el pago: servicios → alquiler → IVA.
-  const creditsOnServices = round2(Math.min(alreadyPaid, servicesOwedNet));
-  const remainingServicesOwed = round2(servicesOwedNet - creditsOnServices);
-  const creditsAfterServices = round2(alreadyPaid - creditsOnServices);
-  const remainingRentOwed = round2(Math.max(rentOwedNet - creditsAfterServices, 0));
-  // IVA: créditos que exceden servicios + alquiler cubren el IVA antes que los punitorios.
-  // Sin este concepto, en contratos con IVA el 21% del pago quedaba etiquetado como
-  // SOBREPAGO ("a favor próximo mes") en recibos, aunque el balance fuera correcto.
-  const creditsBeyondRent = round2(Math.max(creditsAfterServices - rentOwedNet, 0));
-  const remainingIvaOwed = round2(Math.max(ivaOwedNet - creditsBeyondRent, 0));
+  // P1 (auditoría 2026-12-04): cuánto falta de cada concepto sale de los CONCEPTOS REALES de
+  // los recibos anteriores (`computeCoverage`, fuente única compartida con la Deuda), no de
+  // re-repartir el efectivo total en cascada contra los cargos ACTUALES. Si entre un pago y el
+  // siguiente se cargaba un servicio, el re-reparto suponía que la plata vieja había ido a ese
+  // servicio y el pago nuevo se etiquetaba ALQUILER (Tapia mar-2026: la cochera; Ciuro
+  // ago-2026: $27.310 de alquiler de más y $164.070 de expensas de menos).
+  //
+  // Mismas convenciones que antes: el descuento se imputa contra el alquiler (después IVA,
+  // después servicios); lo pagado de más en un concepto (servicio que bajó o se borró) y los
+  // SOBREPAGO anteriores cubren lo que falta en orden servicios → alquiler → IVA.
+  const coverage = computeCoverage(record, priorTxs, { iva: ivaForPunitory });
+  const rem = coverage.remaining;
+  // El saldo a favor del mes anterior es plata del PRIMER pago (regla Biassi): cubre en el
+  // mismo orden, sin la mora que ya pagó el crédito (`creditPaidPunitory`).
+  applyCascade(rem, round2(Math.max(prevBalance - creditPaidPunitory, 0)));
+  const remainingServicesOwed = round2(rem.services.reduce((acc, x) => acc + x.amount, 0));
+  const remainingRentOwed = rem.rent;
+  const remainingIvaOwed = rem.iva;
   const remainingPunitoryOwed = round2(Math.max(punitoryAmount, 0)); // ya neto de créditos/frozen
 
   // Cuánto de ESTE pago se imputa a cada concepto (servicios → alquiler → IVA → punitorios → excedente)
@@ -414,21 +394,10 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   //    líneas negativas (reducen el neto), igual que en el formulario de pago.
   if (servicesPay > 0) {
     let svcBudget = servicesPay;
-    let skip = creditsOnServices; // porción de servicios ya cubierta por créditos previos
-    for (const s of record.services) {
-      const cat = s.conceptType?.category;
-      if (cat === 'DESCUENTO' || cat === 'BONIFICACION') continue; // se imputan al alquiler
-      const label = formatServiceLabel(s);
-      const type = s.conceptType?.name || 'SERVICIO';
-      let amt = s.amount;
-      if (skip > 0) {
-        const sk = Math.min(skip, amt);
-        amt = round2(amt - sk);
-        skip = round2(skip - sk);
-      }
-      if (amt > 0 && svcBudget > 0) {
-        const pay = round2(Math.min(amt, svcBudget));
-        concepts.push({ type, amount: pay, description: label });
+    for (const sv of rem.services) {
+      if (sv.amount > 0 && svcBudget > 0) {
+        const pay = round2(Math.min(sv.amount, svcBudget));
+        concepts.push({ type: sv.name, amount: pay, description: formatServiceLabel(sv.service) });
         svcBudget = round2(svcBudget - pay);
       }
     }
