@@ -464,8 +464,6 @@ function LiquidacionTab({ groupId }) {
                             {m.renglones.map((l, i) => (
                               <Linea key={i} indent={16} label={l.concepto} value={l.importe} className={l.tipo === 'SALDO_A_FAVOR' ? 'text-base-content/70' : ''} />
                             ))}
-                            <div className="flex justify-end"><div className="w-48 border-t border-base-200 mt-0.5" /></div>
-                            <Linea indent={16} label={`Total ${m.periodLabel}`} value={m.subtotal} className="font-semibold" />
                           </Grupo>
                         ))}
                         <Total label="Total cobrado en el mes" value={data.totalCobrado} />
