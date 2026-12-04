@@ -1,6 +1,6 @@
 // Report Data Service - Prisma queries for all report types
 const { numeroATexto, sumPunitoryConcepts } = require('../utils/helpers');
-const { round2, diffCalendarDays, debtDelinquencyDays, getHolidaysForYear, computeLiveRecordPunitory } = require('../utils/punitory');
+const { round2, diffCalendarDays, debtDelinquencyDays, getHolidaysForYear } = require('../utils/punitory');
 const { MONTH_NAMES } = require('../utils/constants');
 const { formatServiceLabel } = require('../utils/serviceLabel');
 // A-25: "hoy" del negocio en ART, TZ-inmune (ver dateUtils.js). El servidor
@@ -146,8 +146,11 @@ const buildDeudasUnificadas = (deudasVivas, cobradoDetalle) => {
   return [...pendientes, ...resto];
 };
 
-// Categorías que se muestran en la liquidación (mismo set que buildLiquidacionFromRecord).
-const LIQUIDACION_CATEGORIES_DEUDA = new Set(['IMPUESTO', 'SERVICIO', 'DESCUENTO', 'BONIFICACION']);
+// La liquidación lista TODOS los cargos del mes, igual que `servicesTotal` de Control
+// Mensual (descuento/bonificación restan, todo lo demás suma). Antes sólo mostraba
+// IMPUESTO/SERVICIO/DESCUENTO/BONIFICACION: cargos OTROS/GASTO (multa de rescisión,
+// saldo pendiente del mes anterior, cochera...) se cobraban pero no figuraban, y el
+// total y lo pendiente daban menos que en Control Mensual (2026-12-01).
 
 // ================================================================
 // REGLA DE NEGOCIO: qué categoría reduce la BASE DE HONORARIOS
@@ -176,7 +179,7 @@ const CATEGORIA_QUE_NO_RESTA_HONORARIOS = 'BONIFICACION';
 // repartir un crédito aplicado).
 const originalServiciosIvaTotal = (rec) => {
   if (!rec) return 0;
-  const originalServicios = (rec.services || []).filter((s) => LIQUIDACION_CATEGORIES_DEUDA.has(s.conceptType?.category));
+  const originalServicios = rec.services || [];
   return round2(
     originalServicios.reduce((s, sv) => {
       const isDiscount = sv.conceptType?.category === 'DESCUENTO' || sv.conceptType?.category === 'BONIFICACION';
@@ -242,7 +245,7 @@ const buildConceptosDeudaPagada = (rec, det, rentHistory) => {
   }
 
   if (det.servicios > 0.009) {
-    const originalServicios = (rec.services || []).filter((s) => LIQUIDACION_CATEGORIES_DEUDA.has(s.conceptType?.category));
+    const originalServicios = rec.services || [];
     const originalServiciosTotal = originalServiciosIvaTotal(rec);
     if (Math.abs(originalServiciosTotal - det.servicios) < 1) {
       const mesVencidoRec = rec.periodMonth === 1 ? 12 : rec.periodMonth - 1;
@@ -418,7 +421,7 @@ const getLiquidacionData = async (groupId, contractId, month, year, options = {}
         include: { concepts: true },
         orderBy: { paymentDate: 'asc' },
       },
-      debt: true,
+      debt: { include: { payments: { orderBy: { createdAt: 'asc' } } } },
     },
   });
 
@@ -447,7 +450,7 @@ const getLiquidacionData = async (groupId, contractId, month, year, options = {}
           },
           services: { include: { conceptType: true } },
           transactions: { include: { concepts: true }, orderBy: { paymentDate: 'asc' } },
-          debt: true,
+          debt: { include: { payments: { orderBy: { createdAt: 'asc' } } } },
         },
       });
     } catch (e) {
@@ -527,8 +530,6 @@ const buildLiquidacionFromRecord = async (monthlyRecord, empresa, month, year, o
   // Detect if contract had a rent adjustment this month
   const ajusteEstesMes = findAjusteForMonth(contract.rentHistory, monthlyRecord.monthNumber);
 
-  // Only show IMPUESTO, SERVICIO, DESCUENTO, BONIFICACION in liquidation reports
-  const LIQUIDACION_CATEGORIES = new Set(['IMPUESTO', 'SERVICIO', 'DESCUENTO', 'BONIFICACION']);
 
   const conceptos = [];
 
@@ -561,7 +562,6 @@ const buildLiquidacionFromRecord = async (monthlyRecord, empresa, month, year, o
 
   for (const svc of monthlyRecord.services) {
     const cat = svc.conceptType?.category;
-    if (!LIQUIDACION_CATEGORIES.has(cat)) continue;
     const isDiscount = cat === 'DESCUENTO' || cat === 'BONIFICACION';
     const label = formatServiceLabel(svc);
     const showPeriodo = cat === 'IMPUESTO' || cat === 'SERVICIO';
@@ -575,8 +575,33 @@ const buildLiquidacionFromRecord = async (monthlyRecord, empresa, month, year, o
     });
   }
 
-  if (monthlyRecord.includeIva && monthlyRecord.ivaAmount > 0) {
-    conceptos.push({ concepto: 'IVA (21%)', base: monthlyRecord.rentAmount, importe: monthlyRecord.ivaAmount });
+  // FUENTE ÚNICA (2026-12-01): las mismas cifras que muestra Control Mensual
+  // (`computeRecordLiveFigures`, monthlyRecordService.js) — punitorio BRUTO del mes
+  // (cobrado + adeudado) y días TOTALES de mora. Antes acá había un cálculo propio
+  // que, con Deuda abierta, tomaba sólo la parte IMPAGA del punitorio: el mes
+  // mostraba "Punitorios (31 días) $4.896" en vez de $99.428 y, como lo cobrado de
+  // punitorios se restaba igual, figuraba PAGADO debiendo plata. Control Mensual
+  // tiene la palabra; no volver a calcular punitorios acá.
+  const { computeRecordLiveFigures } = require('./monthlyRecordService');
+  const holidays = options.holidays || await getHolidaysForYear(monthlyRecord.periodYear);
+  const liveFigures = await computeRecordLiveFigures(
+    {
+      ...monthlyRecord,
+      // Mismo orden que Control Mensual (por carga): el helper toma el último pago del final.
+      transactions: [...(monthlyRecord.transactions || [])].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)),
+    },
+    contract,
+    holidays,
+    { debtPreloaded: options.debtPreloaded || null, calculationDate: options.calculationDate || null },
+  );
+  const livePunitoryAmt = round2(liveFigures.totalPunitoriosHistoricos || 0);
+  const livePunitoryDays = liveFigures.livePunitoryDays || 0;
+
+  // IVA en vivo, el mismo de Control Mensual (21% del alquiler ACTUAL). El `ivaAmount`
+  // guardado puede quedar viejo si cambió el alquiler/multa y el mes no se recalculó.
+  const ivaVivo = round2(liveFigures.ivaAmount || 0);
+  if (monthlyRecord.includeIva && ivaVivo > 0) {
+    conceptos.push({ concepto: 'IVA (21%)', base: monthlyRecord.rentAmount, importe: ivaVivo });
   }
 
   // Punitorios EN VIVO (no el campo congelado monthlyRecord.punitoryAmount, que solo
@@ -585,33 +610,6 @@ const buildLiquidacionFromRecord = async (monthlyRecord, empresa, month, year, o
   // usa Control Mensual / /monthly-control (computeLiveRecordPunitory / deuda viva).
   // Confirmado con el usuario 2026-07-15: estos punitorios en vivo SÍ cuentan para
   // el total y el estado de pago del mes (pueden pasar un mes de PAGADO a PAGO PARCIAL).
-  let livePunitoryAmt = 0;
-  let livePunitoryDays = 0;
-  if (!monthlyRecord.punitoryForgiven) {
-    if (monthlyRecord.debt && monthlyRecord.debt.status !== 'PAID') {
-      const live = await liveDebtFigures(monthlyRecord.debt);
-      livePunitoryAmt = round2(live.punitoriosPendientes);
-      livePunitoryDays = debtDelinquencyDays(monthlyRecord.debt);
-    } else if (monthlyRecord.debt) {
-      livePunitoryAmt = round2(monthlyRecord.debt.accumulatedPunitory || 0);
-      livePunitoryDays = debtDelinquencyDays(monthlyRecord.debt);
-    } else {
-      // Inyectable vía options.holidays (preload en getLiquidacionesAllContracts,
-      // evita N llamadas a DB en el loop; también permite tests puros sin DB).
-      const holidays = options.holidays || await getHolidaysForYear(monthlyRecord.periodYear);
-      const liveResult = computeLiveRecordPunitory(monthlyRecord, contract, holidays, {
-        isFullyPaid: monthlyRecord.status === 'COMPLETE',
-        calculationDate: options.calculationDate,
-      });
-      livePunitoryAmt = round2(liveResult.amount);
-      // `liveResult.days` mide días "desde el último pago" — si hubo un pago HOY
-      // sobre un punitorio viejo que quedó parcialmente impago, da 0 aunque el
-      // monto ($21.600 en el caso Vaisman/C01 2026-07-15) sigue representando
-      // varios días de mora ya congelados antes de ese pago. Nunca mostrar menos
-      // días que los que ya estaban congelados en el record.
-      livePunitoryDays = Math.max(liveResult.days, monthlyRecord.punitoryDays || 0);
-    }
-  }
   const punitoryAmt = livePunitoryAmt;
   if (punitoryAmt > 0) {
     conceptos.push({ concepto: `Punitorios (${livePunitoryDays} días)`, base: null, importe: punitoryAmt });
@@ -661,7 +659,7 @@ const buildLiquidacionFromRecord = async (monthlyRecord, empresa, month, year, o
   const serviciosTotal = conceptos
     .filter(c => c.isService && c.category !== CATEGORIA_QUE_RESTA_HONORARIOS)
     .reduce((s, c) => s + c.importe, 0);
-  const ivaTotal = (monthlyRecord.includeIva && monthlyRecord.ivaAmount > 0) ? monthlyRecord.ivaAmount : 0;
+  const ivaTotal = (monthlyRecord.includeIva && ivaVivo > 0) ? ivaVivo : 0;
   const serviciosIvaTotal = Math.max(0, serviciosTotal + ivaTotal);
   const alquilerTotal = monthlyRecord.rentAmount;
 
@@ -765,7 +763,10 @@ const buildLiquidacionFromRecord = async (monthlyRecord, empresa, month, year, o
   // la cascada de pagos solo mezcla mal alquiler↔sobrepago cuando servicesTotal
   // estaba mal en el momento del pago, nunca la imputación de servicios/punitorios
   // ya cubiertos en efectivo).
-  const trueSaldoAFavor = monthlyRecord.balance > 0 ? round2(monthlyRecord.balance) : 0;
+  // 2026-12-01: el balance de Control Mensual (`balanceReal`, con la mora BRUTA), no el
+  // `monthlyRecord.balance` guardado: ése no incluye la mora de una Deuda ya saldada y
+  // daba un saldo a favor inflado (Ciuro jul-2026: $136.760 en vez de $5.027).
+  const trueSaldoAFavor = liveFigures.balanceReal > 0 ? round2(liveFigures.balanceReal) : 0;
   const saldoDiff = round2(saldoAFavor - trueSaldoAFavor);
   if (Math.abs(saldoDiff) > 0.01) {
     paidAlquiler = round2(Math.max(0, paidAlquiler + saldoDiff));
@@ -1052,7 +1053,7 @@ const getLiquidacionesAllContracts = async (groupId, month, year, propertyIds = 
     },
     services: { include: { conceptType: true } },
     transactions: { include: { concepts: true }, orderBy: { paymentDate: 'asc' } },
-    debt: true,
+    debt: { include: { payments: { orderBy: { createdAt: 'asc' } } } },
   };
   const orderByClause = { contract: { property: { address: 'asc' } } };
 

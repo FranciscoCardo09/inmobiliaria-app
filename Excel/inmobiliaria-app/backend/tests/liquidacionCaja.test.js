@@ -52,7 +52,12 @@ function buildReportService(prisma) {
     // getLiquidacionesAllContracts auto-crea registros del período global antes de
     // consultar; en este test los registros ya existen (construidos a mano), así
     // que lo dejamos como no-op para no arrastrar todo el motor de recálculo.
-    './monthlyRecordService': { getOrCreateMonthlyRecords: async () => {} },
+    // `computeRecordLiveFigures` es la REAL: la Liquidación saca de ahí las cifras de
+    // Control Mensual y no debe mockearse.
+    './monthlyRecordService': {
+      getOrCreateMonthlyRecords: async () => {},
+      computeRecordLiveFigures: require('../src/services/monthlyRecordService').computeRecordLiveFigures,
+    },
   });
 }
 

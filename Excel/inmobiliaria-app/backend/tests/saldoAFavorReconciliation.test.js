@@ -39,6 +39,7 @@ const makeRecord = (overrides = {}) => ({
   id: 'mr-1',
   monthNumber: 10,
   rentAmount: 977344,
+  servicesTotal: 0, // siempre presente en la base (columna NOT NULL)
   punitoryAmount: 0,
   punitoryDays: 0,
   punitoryForgiven: false,
@@ -191,6 +192,7 @@ describe('Reconciliación saldoAFavor vs monthlyRecord.balance (caso real Cazaux
       monthNumber: 8,
       rentAmount: 913064,
       services: [{ id: 's1', amount: 125848, conceptType: { category: 'BONIFICACION', label: 'Bonificación', name: 'BONIFICACION' } }],
+      servicesTotal: -125848, // la bonificación resta (913064 - 125848 = 787216 = totalDue)
       previousBalance: 0,
       amountPaid: 797216,
       totalDue: 787216,

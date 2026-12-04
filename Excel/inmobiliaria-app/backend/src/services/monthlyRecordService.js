@@ -344,6 +344,147 @@ async function copyLastMonthServices(contract, postExpiryRecordId) {
 }
 
 /**
+ * FUENTE ÚNICA de las cifras "en vivo" de un mes: lo que muestra Control Mensual
+ * (punitorio BRUTO, días de mora, total del mes, debe / a favor) y lo que la
+ * Liquidación tiene que repetir. Antes la Liquidación tenía su propio cálculo de
+ * punitorios (con Deuda abierta usaba sólo la parte IMPAGA) y los dos reportes
+ * decían cosas distintas para el mismo mes. Control Mensual tiene la palabra:
+ * cualquier pantalla que muestre estos números debe salir de acá.
+ *
+ * `record` necesita `transactions` (con `concepts`, en orden de carga asc) y
+ * `debt` (con `payments`). `debtPreloaded` es opcional (evita N+1 en lotes).
+ */
+const computeRecordLiveFigures = async (record, contract, holidays, { debtPreloaded = null, isPostExpiry = !!record.isPostExpiry, calculationDate = null } = {}) => {
+  // `calculationDate` sólo para reportes/tests con fecha fija; la pantalla usa hoy (ART).
+  const today = calculationDate || getTodayLocalString();
+  // Calcular datos de deuda en vivo si existe
+  let debtInfo = null;
+
+  if (record.debt && record.debt.status !== 'PAID') {
+    // Optimize: skip individual debt updates and use preloaded data to avoid N+1 queries.
+    // A-25: día ART correcto (string, TZ-inmune), no `new Date()` crudo del proceso.
+    const { amount, days, remainingDebt, unpaidAccumulatedPunitory, startDate, endDate, newPunitoryAmount, grossPunitoryToDate } = await calculateDebtPunitory(record.debt, today, debtPreloaded, true);
+    debtInfo = {
+      ...record.debt,
+      liveAccumulatedPunitory: amount,
+      // Días TOTALES de mora (desde punitoryStartDate hasta hoy), no el tramo `days`
+      // desde el último pago parcial — con varios pagos en tandas ese tramo puede dar
+      // "2 días" cuando la deuda lleva 20 días de atraso real.
+      livePunitoryDays: debtDelinquencyDays(record.debt, endDate || (calculationDate ? new Date(calculationDate) : getTodayLocalDate())),
+      liveCurrentTotal: remainingDebt + (unpaidAccumulatedPunitory || 0) + amount,
+      remainingDebt,
+      unpaidAccumulatedPunitory: unpaidAccumulatedPunitory || 0,
+      newPunitoryAmount: newPunitoryAmount || 0,
+      grossPunitoryToDate: grossPunitoryToDate || 0,
+      punitoryFromDate: startDate,
+      punitoryToDate: endDate,
+    };
+  } else if (record.debt) {
+    debtInfo = {
+      ...record.debt, liveCurrentTotal: 0, liveAccumulatedPunitory: 0,
+      // Deuda saldada: días totales hasta que se saldó (lastPaymentDate/closedAt).
+      livePunitoryDays: debtDelinquencyDays(record.debt),
+      remainingDebt: 0, newPunitoryAmount: 0, punitoryFromDate: null, punitoryToDate: null,
+    };
+  }
+
+  // FUENTE ÚNICA: punitorio BRUTO del período (cobrado + adeudado), el mismo helper que
+  // usan `_recalculateCore` y el refresh de más arriba. Así la columna TOTAL de la
+  // pantalla y el `totalDue` guardado en la base son el mismo número por construcción:
+  // antes el display ya usaba el bruto (caso Ponce) pero la persistencia usaba el neto
+  // impago, y era la persistencia la que viajaba como saldo a favor al mes siguiente.
+  const punitoryOutsideConceptsForDisplay = record.debt
+    ? _punitoryOutsideConcepts(
+      record.debt,
+      record.debt.status !== 'PAID'
+        ? { remainingDebt: debtInfo?.remainingDebt, unpaidAccumulatedPunitory: debtInfo?.unpaidAccumulatedPunitory, amount: debtInfo?.liveAccumulatedPunitory }
+        : null,
+      record
+    )
+    : undefined;
+  const livePunResult = computeGrossRecordPunitory(record, contract, holidays, {
+    punitoryOutsideConcepts: punitoryOutsideConceptsForDisplay,
+    isPostExpiry,
+    calculationDate: today,
+  });
+  let livePunitoryAmount = livePunResult.amount;
+  let livePunitoryDays = livePunResult.days;
+  // Split para el desglose "Acumulados / Actuales" de la pantalla: "Actuales" es el tramo
+  // devengado en vivo, "Acumulados" es todo el resto (ya cobrado + congelado). Se
+  // mantiene la propiedad `anteriores + actuales === bruto`.
+  let punitoriosActuales = livePunResult.newPunitory;
+  let punitoriosAnteriores = round2(livePunitoryAmount - punitoriosActuales);
+
+  // Calculate IVA (21% of rent if includeIva is true)
+  const ivaAmount = record.includeIva ? record.rentAmount * 0.21 : 0;
+
+  // Live total = rent + services + live punitorios + IVA - a favor anterior.
+  // Se muestra clampeado a 0 (no se puede "deber negativo")...
+  const liveTotalDueRaw = record.rentAmount + record.servicesTotal + livePunitoryAmount + ivaAmount - record.previousBalance;
+  const liveTotalDue = Math.max(liveTotalDueRaw, 0);
+  // ...pero el balance se calcula SIN clampear, igual que el `balance` persistido (C-01).
+  // Con el clamp, un mes cubierto de sobra por el crédito mostraba "A Favor Sig." = 0
+  // mientras la base arrastraba el excedente al mes siguiente: la pantalla contradecía al
+  // número que efectivamente viajaba.
+  const liveBalance = Math.round((record.amountPaid - liveTotalDueRaw) * 100) / 100;
+
+  // TOTALES HISTÓRICOS: incluyen punitorios de la deuda (pagados + impagos)
+  let totalPunitoriosHistoricos = livePunitoryAmount; // Punitorios del record
+  let totalAbonado = record.amountPaid; // Lo pagado al record (ya incluye pagos de deuda)
+  let totalHistorico = liveTotalDue; // Total con punitorios del record + IVA
+
+  if (debtInfo && record.debt) {
+    // `livePunitoryAmount` ya viene BRUTO del helper (conceptos PUNITORIOS cobrados en el
+    // record + impago en vivo de la Deuda), así que el total histórico es ese mismo
+    // número — el mismo que `_recalculateCore` persiste en `totalDue`. Acá sólo se
+    // reconstruye el split que muestra la pantalla.
+    //
+    // Antes esto usaba `grossPunitoryToDate` de la Deuda. Servía para el caso Ponce
+    // (2026-07-13), donde `payDebt` ya había reescrito `accumulatedPunitory` con el bruto
+    // a la fecha, pero NO para una deuda recién creada: ahí `accumulatedPunitory` es el
+    // punitorio IMPAGO del record, así que ese "bruto" no incluye lo que el pago
+    // pre-cierre ya había cubierto — y faltaba exactamente esa parte.
+    if (record.debt.status === 'PAID') {
+      // Deuda saldada: no queda tramo vivo, todo el bruto es "acumulado".
+      punitoriosActuales = 0;
+      punitoriosAnteriores = livePunitoryAmount;
+    } else {
+      punitoriosActuales = debtInfo.newPunitoryAmount || 0;
+      punitoriosAnteriores = round2(livePunitoryAmount - punitoriosActuales);
+    }
+    totalPunitoriosHistoricos = livePunitoryAmount;
+
+    // Días de mora para mostrar en el frontend
+    livePunitoryDays = debtInfo.livePunitoryDays || 0;
+
+    // Total ADEUDADO real = alquiler + servicios + IVA + punitorios totales - a favor anterior.
+    // NO usar amountPaid: incluiría el sobrepago e inflaría el total ocultando el saldo a favor.
+    totalHistorico = Math.max(
+      Math.round((record.rentAmount + record.servicesTotal + ivaAmount + totalPunitoriosHistoricos - record.previousBalance) * 100) / 100,
+      0
+    );
+  }
+
+  // COLUMNA "TOTAL" de Control Mensual (decisión del usuario 2026-09-28): lo que COSTÓ el
+  // mes — alquiler + servicios + IVA + punitorios — sin restarle el saldo a favor, que ya
+  // tiene su propia columna ("A Favor Ant."). Antes la columna mostraba el neto CLAMPEADO
+  // a 0, así que un mes enteramente cubierto por el crédito aparecía con alquiler y
+  // punitorios a la vista y TOTAL $0, como si el mes se hubiera evaporado.
+  const totalMes = round2(record.rentAmount + record.servicesTotal + ivaAmount + totalPunitoriosHistoricos);
+  // Neto SIN clampear: es el que define cuánta plata pasa al mes siguiente. Clampearlo
+  // (como hacía `totalHistorico`) borraba el excedente del crédito: "A Favor Sig." salía
+  // vacío mientras el mes siguiente mostraba ese mismo saldo en "A Favor Ant.", o sea la
+  // pantalla se contradecía sola. Mismo criterio que C-01 en `_recalculateCore`.
+  const netoMes = round2(totalMes - record.previousBalance);
+  const balanceReal = round2(totalAbonado - netoMes);
+  return {
+    debtInfo, ivaAmount, livePunitoryAmount, livePunitoryDays, liveTotalDue, liveBalance,
+    totalPunitoriosHistoricos, punitoriosAnteriores, punitoriosActuales,
+    totalAbonado, totalHistorico, totalMes, balanceReal,
+  };
+};
+
+/**
  * Get or create monthly records for all active contracts in a group for a given period.
  * This is the core auto-generation function.
  *
@@ -1039,126 +1180,11 @@ const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
       }
     }
 
-    // Calcular datos de deuda en vivo si existe
-    let debtInfo = null;
-
-    if (record.debt && record.debt.status !== 'PAID') {
-      // Optimize: skip individual debt updates and use preloaded data to avoid N+1 queries.
-      // A-25: día ART correcto (string, TZ-inmune), no `new Date()` crudo del proceso.
-      const { amount, days, remainingDebt, unpaidAccumulatedPunitory, startDate, endDate, newPunitoryAmount, grossPunitoryToDate } = await calculateDebtPunitory(record.debt, getTodayLocalString(), debtPreloaded, true);
-      debtInfo = {
-        ...record.debt,
-        liveAccumulatedPunitory: amount,
-        // Días TOTALES de mora (desde punitoryStartDate hasta hoy), no el tramo `days`
-        // desde el último pago parcial — con varios pagos en tandas ese tramo puede dar
-        // "2 días" cuando la deuda lleva 20 días de atraso real.
-        livePunitoryDays: debtDelinquencyDays(record.debt, endDate || getTodayLocalDate()),
-        liveCurrentTotal: remainingDebt + (unpaidAccumulatedPunitory || 0) + amount,
-        remainingDebt,
-        unpaidAccumulatedPunitory: unpaidAccumulatedPunitory || 0,
-        newPunitoryAmount: newPunitoryAmount || 0,
-        grossPunitoryToDate: grossPunitoryToDate || 0,
-        punitoryFromDate: startDate,
-        punitoryToDate: endDate,
-      };
-    } else if (record.debt) {
-      debtInfo = {
-        ...record.debt, liveCurrentTotal: 0, liveAccumulatedPunitory: 0,
-        // Deuda saldada: días totales hasta que se saldó (lastPaymentDate/closedAt).
-        livePunitoryDays: debtDelinquencyDays(record.debt),
-        remainingDebt: 0, newPunitoryAmount: 0, punitoryFromDate: null, punitoryToDate: null,
-      };
-    }
-
-    // FUENTE ÚNICA: punitorio BRUTO del período (cobrado + adeudado), el mismo helper que
-    // usan `_recalculateCore` y el refresh de más arriba. Así la columna TOTAL de la
-    // pantalla y el `totalDue` guardado en la base son el mismo número por construcción:
-    // antes el display ya usaba el bruto (caso Ponce) pero la persistencia usaba el neto
-    // impago, y era la persistencia la que viajaba como saldo a favor al mes siguiente.
-    const punitoryOutsideConceptsForDisplay = record.debt
-      ? _punitoryOutsideConcepts(
-        record.debt,
-        record.debt.status !== 'PAID'
-          ? { remainingDebt: debtInfo?.remainingDebt, unpaidAccumulatedPunitory: debtInfo?.unpaidAccumulatedPunitory, amount: debtInfo?.liveAccumulatedPunitory }
-          : null,
-        record
-      )
-      : undefined;
-    const livePunResult = computeGrossRecordPunitory(record, contract, holidays, {
-      punitoryOutsideConcepts: punitoryOutsideConceptsForDisplay,
-      isPostExpiry,
-      calculationDate: getTodayLocalString(),
-    });
-    let livePunitoryAmount = livePunResult.amount;
-    let livePunitoryDays = livePunResult.days;
-    // Split para el desglose "Acumulados / Actuales" de la pantalla: "Actuales" es el tramo
-    // devengado en vivo, "Acumulados" es todo el resto (ya cobrado + congelado). Se
-    // mantiene la propiedad `anteriores + actuales === bruto`.
-    let punitoriosActuales = livePunResult.newPunitory;
-    let punitoriosAnteriores = round2(livePunitoryAmount - punitoriosActuales);
-
-    // Calculate IVA (21% of rent if includeIva is true)
-    const ivaAmount = record.includeIva ? record.rentAmount * 0.21 : 0;
-
-    // Live total = rent + services + live punitorios + IVA - a favor anterior.
-    // Se muestra clampeado a 0 (no se puede "deber negativo")...
-    const liveTotalDueRaw = record.rentAmount + record.servicesTotal + livePunitoryAmount + ivaAmount - record.previousBalance;
-    const liveTotalDue = Math.max(liveTotalDueRaw, 0);
-    // ...pero el balance se calcula SIN clampear, igual que el `balance` persistido (C-01).
-    // Con el clamp, un mes cubierto de sobra por el crédito mostraba "A Favor Sig." = 0
-    // mientras la base arrastraba el excedente al mes siguiente: la pantalla contradecía al
-    // número que efectivamente viajaba.
-    const liveBalance = Math.round((record.amountPaid - liveTotalDueRaw) * 100) / 100;
-
-    // TOTALES HISTÓRICOS: incluyen punitorios de la deuda (pagados + impagos)
-    let totalPunitoriosHistoricos = livePunitoryAmount; // Punitorios del record
-    let totalAbonado = record.amountPaid; // Lo pagado al record (ya incluye pagos de deuda)
-    let totalHistorico = liveTotalDue; // Total con punitorios del record + IVA
-
-    if (debtInfo && record.debt) {
-      // `livePunitoryAmount` ya viene BRUTO del helper (conceptos PUNITORIOS cobrados en el
-      // record + impago en vivo de la Deuda), así que el total histórico es ese mismo
-      // número — el mismo que `_recalculateCore` persiste en `totalDue`. Acá sólo se
-      // reconstruye el split que muestra la pantalla.
-      //
-      // Antes esto usaba `grossPunitoryToDate` de la Deuda. Servía para el caso Ponce
-      // (2026-07-13), donde `payDebt` ya había reescrito `accumulatedPunitory` con el bruto
-      // a la fecha, pero NO para una deuda recién creada: ahí `accumulatedPunitory` es el
-      // punitorio IMPAGO del record, así que ese "bruto" no incluye lo que el pago
-      // pre-cierre ya había cubierto — y faltaba exactamente esa parte.
-      if (record.debt.status === 'PAID') {
-        // Deuda saldada: no queda tramo vivo, todo el bruto es "acumulado".
-        punitoriosActuales = 0;
-        punitoriosAnteriores = livePunitoryAmount;
-      } else {
-        punitoriosActuales = debtInfo.newPunitoryAmount || 0;
-        punitoriosAnteriores = round2(livePunitoryAmount - punitoriosActuales);
-      }
-      totalPunitoriosHistoricos = livePunitoryAmount;
-
-      // Días de mora para mostrar en el frontend
-      livePunitoryDays = debtInfo.livePunitoryDays || 0;
-
-      // Total ADEUDADO real = alquiler + servicios + IVA + punitorios totales - a favor anterior.
-      // NO usar amountPaid: incluiría el sobrepago e inflaría el total ocultando el saldo a favor.
-      totalHistorico = Math.max(
-        Math.round((record.rentAmount + record.servicesTotal + ivaAmount + totalPunitoriosHistoricos - record.previousBalance) * 100) / 100,
-        0
-      );
-    }
-
-    // COLUMNA "TOTAL" de Control Mensual (decisión del usuario 2026-09-28): lo que COSTÓ el
-    // mes — alquiler + servicios + IVA + punitorios — sin restarle el saldo a favor, que ya
-    // tiene su propia columna ("A Favor Ant."). Antes la columna mostraba el neto CLAMPEADO
-    // a 0, así que un mes enteramente cubierto por el crédito aparecía con alquiler y
-    // punitorios a la vista y TOTAL $0, como si el mes se hubiera evaporado.
-    const totalMes = round2(record.rentAmount + record.servicesTotal + ivaAmount + totalPunitoriosHistoricos);
-    // Neto SIN clampear: es el que define cuánta plata pasa al mes siguiente. Clampearlo
-    // (como hacía `totalHistorico`) borraba el excedente del crédito: "A Favor Sig." salía
-    // vacío mientras el mes siguiente mostraba ese mismo saldo en "A Favor Ant.", o sea la
-    // pantalla se contradecía sola. Mismo criterio que C-01 en `_recalculateCore`.
-    const netoMes = round2(totalMes - record.previousBalance);
-    const balanceReal = round2(totalAbonado - netoMes);
+    const {
+      debtInfo, ivaAmount, livePunitoryAmount, livePunitoryDays, liveTotalDue, liveBalance,
+      totalPunitoriosHistoricos, punitoriosAnteriores, punitoriosActuales,
+      totalAbonado, totalHistorico, totalMes, balanceReal,
+    } = await computeRecordLiveFigures(record, contract, holidays, { debtPreloaded, isPostExpiry });
 
     records.push({
       ...record,
@@ -1943,6 +1969,7 @@ const getMonthlyRecordById = async (groupId, id) => {
 };
 
 module.exports = {
+  computeRecordLiveFigures,
   getOrCreateMonthlyRecords,
   recalculateMonthlyRecord,
   recalculateMultipleRecords,
