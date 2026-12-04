@@ -145,6 +145,45 @@ async function baseEsperada(v) {
   return { base: r2(Math.max(rec.rentAmount + Math.max(rec.servicesTotal, 0) + iva - cash - credit, 0)), regla: 'Con pagos: lo que falta de los cargos' };
 }
 
+/**
+ * Regla CONFIRMADA (2026-12-04, "dejarlo como está"): un cargo agregado/quitado después de un
+ * pago parcial del mes cambia la base de la mora DESDE EL ÚLTIMO PAGO (ambos días inclusive),
+ * no desde que se cargó. Devuelve ese extra para la invariante SERVICIO.
+ */
+async function moraRetroactiva(v, delta, m, d) {
+  if (v.openDebt || d <= graceDay(m)) return 0;
+  const rec = await prisma.monthlyRecord.findUnique({ where: { id: v.r.id }, include: { transactions: { include: { concepts: true } } } });
+  const punPaid = rec.transactions.reduce((s, t) => s + t.concepts.filter((c) => c.type === 'PUNITORIOS').reduce((a, c) => a + c.amount, 0), 0);
+  const cash = (rec.amountPaid || 0) - punPaid;
+  if (cash <= 0) return 0; // sin pagos la base es sólo el alquiler: un servicio no genera mora
+  const last = rec.transactions.reduce((a, t) => (new Date(t.paymentDate) > new Date(a.paymentDate) ? t : a));
+  const lastDay = new Date(last.paymentDate).getDate();
+  const iva = rec.includeIva ? rec.rentAmount * 0.21 : 0;
+  if (cash + Math.max(rec.previousBalance || 0, 0) >= rec.rentAmount + rec.servicesTotal + iva - 1) return 0;
+  return r2(delta * RATE * (d - lastDay + 1));
+}
+
+/**
+ * Regla CONFIRMADA (2026-12-04): en el mes abierto la mora no corre sobre la mora impaga; al
+ * pasar a Deuda sí, retroactivamente desde el último pago (ancla). El cierre suma exactamente
+ * mora impaga del último pago × 0,6% × días (ancla..cierre, inclusive).
+ */
+async function saltoDeCierreEsperado(v, closeDate) {
+  const rec = await prisma.monthlyRecord.findUnique({ where: { id: v.r.id }, include: { transactions: { include: { concepts: true }, orderBy: [{ paymentDate: 'asc' }, { createdAt: 'asc' }] } } });
+  const txs = rec.transactions;
+  if (!txs.length) return 0;
+  const last = txs[txs.length - 1];
+  const punLast = last.concepts.filter((c) => c.type === 'PUNITORIOS').reduce((a, c) => a + c.amount, 0);
+  const frozenUnpaid = Math.max((rec.punitoryAmount || 0) - punLast, 0);
+  if (frozenUnpaid <= 0 || v.owed <= 1) return 0;
+  const iva = rec.includeIva ? rec.rentAmount * 0.21 : 0;
+  const punPaid = txs.reduce((s, t) => s + t.concepts.filter((c) => c.type === 'PUNITORIOS').reduce((a, c) => a + c.amount, 0), 0);
+  const cash = (rec.amountPaid || 0) - punPaid;
+  if (cash + Math.max(rec.previousBalance || 0, 0) >= rec.rentAmount + rec.servicesTotal + iva - 1) return 0; // ya era compuesto
+  const days = Math.round((closeDate - new Date(new Date(last.paymentDate).setHours(0, 0, 0, 0))) / 86400000) + 1;
+  return r2(frozenUnpaid * RATE * days);
+}
+
 // ─── Operaciones con su invariante ───────────────────────────────────────────────────────
 
 /** Paga P (o "lo que debe" si amount es 'todo') al mes m del contrato, el día d. */
@@ -202,9 +241,10 @@ async function servicio(key, m, d, name, amount) {
   const cat = types[name].category;
   const delta = cat === 'DESCUENTO' || cat === 'BONIFICACION' ? -amount : amount;
   const esperado = r2(Math.max(v.owed + delta, 0) - Math.max(0, v.aFavor - Math.max(-(v.owed + delta), 0)) * 0);
-  const okDebe = near(after.owed - after.aFavor, v.owed - v.aFavor + delta);
+  const retro = await moraRetroactiva(v, delta, m, d);
+  const okDebe = near(after.owed - after.aFavor, v.owed - v.aFavor + delta + retro);
   check('SERVICIO', okDebe,
-    `${key} ${MES[m]} día ${d}: ${cat === 'BONIFICACION' || cat === 'DESCUENTO' ? 'descuento' : 'servicio'} ${name} ${amount}: debía ${v.owed} (a favor ${v.aFavor}) → debe ${after.owed} (a favor ${after.aFavor}); esperado neto ${r2(v.owed - v.aFavor + delta)}`,
+    `${key} ${MES[m]} día ${d}: ${cat === 'BONIFICACION' || cat === 'DESCUENTO' ? 'descuento' : 'servicio'} ${name} ${amount}: debía ${v.owed} (a favor ${v.aFavor}) → debe ${after.owed} (a favor ${after.aFavor}); esperado neto ${r2(v.owed - v.aFavor + delta + retro)} (mora retroactiva ${retro})`,
     { contrato: key, mes: m, dia: d, servicio: name, monto: amount, debia: v.owed, debe: after.owed, esperado });
   return created;
 }
@@ -212,10 +252,11 @@ async function servicio(key, m, d, name, amount) {
 async function borrarServicio(key, m, d, created, name) {
   setNow(m, d);
   const v = await view(key, m);
+  const retro = await moraRetroactiva(v, -created.amount, m, d);
   await removeService(created.id);
   await flush();
   const after = await view(key, m);
-  check('SERVICIO', near(after.owed - after.aFavor, v.owed - v.aFavor - created.amount),
+  check('SERVICIO', near(after.owed - after.aFavor, v.owed - v.aFavor - created.amount + retro),
     `${key} ${MES[m]} día ${d}: borra ${name} ${created.amount}: debía ${v.owed} (a favor ${v.aFavor}) → debe ${after.owed} (a favor ${after.aFavor})`,
     { contrato: key, mes: m, dia: d });
 }
@@ -223,11 +264,12 @@ async function borrarServicio(key, m, d, created, name) {
 async function activarIva(key, m, d) {
   setNow(m, d);
   const v = await view(key, m);
+  const iva = r2(v.r.rentAmount * 0.21);
+  const retro = await moraRetroactiva(v, iva, m, d);
   await callController(monthlyRecordsController.toggleIva, { params: { groupId: G.id, recordId: v.r.id }, body: { includeIva: true } });
   await flush();
   const after = await view(key, m);
-  const iva = r2(v.r.rentAmount * 0.21);
-  check('SERVICIO', near(after.owed - after.aFavor, v.owed - v.aFavor + iva),
+  check('SERVICIO', near(after.owed - after.aFavor, v.owed - v.aFavor + iva + retro),
     `${key} ${MES[m]} día ${d}: activa IVA (${iva}): debía ${v.owed} → debe ${after.owed}`, { contrato: key, mes: m, dia: d });
 }
 
@@ -266,14 +308,20 @@ async function moraEntre(key, m, d1, d2, mesObs = m) {
 /** Cierre: pasar a Deuda no cambia lo que se debe. */
 async function cerrar(m) {
   setNow(m + 1 > 12 ? 12 : m + 1, 1);
-  const before = {};
-  for (const key of Object.keys(KEYS)) { const v = await view(key, m); if (v) before[key] = v.owed; }
+  const before = {}; const salto = {};
+  const closeDate = new Date(YEAR, m, 1); // día 1 del mes siguiente
+  for (const key of Object.keys(KEYS)) {
+    const v = await view(key, m);
+    if (!v) continue;
+    before[key] = v.owed;
+    salto[key] = v.openDebt ? 0 : await saltoDeCierreEsperado(v, closeDate);
+  }
   await closeMonth(G.id, m, YEAR);
   await flush();
   for (const key of Object.keys(before)) {
     const v = await view(key, m);
-    check('CIERRE', near(v.owed, before[key]),
-      `${key} cierre de ${MES[m]}: antes debía ${before[key]}, después ${v.owed}`, { contrato: key, mes: m });
+    check('CIERRE', near(v.owed, before[key] + salto[key]),
+      `${key} cierre de ${MES[m]}: antes debía ${before[key]}, después ${v.owed} (esperado ${r2(before[key] + salto[key])}; mora sobre mora retroactiva ${salto[key]})`, { contrato: key, mes: m });
   }
 }
 
