@@ -54,6 +54,15 @@ const dayKey = (d) => new Date(d).toISOString().slice(0, 10);
         const cash = r2(mine.filter((x) => x.monthlyRecord.periodMonth === p.periodMonth && x.monthlyRecord.periodYear === p.periodYear).reduce((s, x) => s + x.amount, 0));
         check('F1', Math.abs(cash - p.subtotal - (p.saldoAFavorGenerado || 0)) <= 0.02, `${who} ${p.periodLabel}: cobrado ${p.subtotal} + a favor ${p.saldoAFavorGenerado} ≠ efectivo ${cash}`);
       }
+      // F1b: el "Total <mes>" de cada mes del recuadro = Σ de sus renglones.
+      const { liquidacionBox } = require('../src/services/liquidacionPorFecha');
+      for (const sec of liquidacionBox(row).secciones) {
+        for (const gr of sec.grupos) {
+          if (!gr.pie) continue;
+          const sl = r2(gr.lineas.reduce((a, l) => a + l.importe, 0));
+          check('F1', Math.abs(sl - gr.pie.importe) <= 0.02, `${who} ${gr.titulo}: "${gr.pie.texto}" ${gr.pie.importe} ≠ Σ renglones ${sl}`);
+        }
+      }
       // F2
       const efDias = mine.filter((x) => x.paymentMethod === 'EFECTIVO').map((x) => dayKey(x.paymentDate));
       const efRows = row.pagos.filter((p) => p.metodo === 'EFECTIVO');

@@ -199,7 +199,7 @@ describe('Totales y vista', () => {
   test('vista: recuadro con meses → total → saldo a favor (sin la lista de pagos); deudas aunque no haya pagado', () => {
     const kinds = liquidacionDisplayLines(rows[0]).map((l) => l.kind);
     // Decisión del usuario (2026-12-04): la lista de pagos va abajo, en "Pagos registrados".
-    assert.deepEqual(kinds, ['contrato', 'seccion', 'mes', 'renglon', 'total', 'nota']);
+    assert.deepEqual(kinds, ['contrato', 'seccion', 'mes', 'renglon', 'subtotal', 'total', 'nota']);
     const box = liquidacionBox(rows[0]);
     assert.equal(box.cobrado, 150000);
     assert.deepEqual(box.secciones.map((x) => x.titulo), ['Pagos de Noviembre 2026']);

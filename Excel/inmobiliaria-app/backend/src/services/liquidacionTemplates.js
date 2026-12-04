@@ -146,8 +146,9 @@ const drawBoxPDF = (doc, P, state, box, currency) => {
       if (g.pie) {
         ensure(H.pie);
         rule(state.y + 1, R - 110, C.line, 0.4);
-        doc.font(F.b).fontSize(8.5).fillColor(C.red).text(g.pie.texto, L + PAD + 18, state.y + 4);
-        amount(fmt(g.pie.importe, currency), state.y + 4, F.b, 8.5, C.red);
+        const pieColor = g.pie.deuda ? C.red : C.black;
+        doc.font(F.b).fontSize(8.5).fillColor(pieColor).text(g.pie.texto, L + PAD + 18, state.y + 4);
+        amount(fmt(g.pie.importe, currency), state.y + 4, F.b, 8.5, pieColor);
         state.y += H.pie;
       }
       state.y += H.gap;
@@ -330,7 +331,10 @@ const generateLiquidacionAllDOCX = async (rows) => {
       for (const g of sec.grupos) {
         trs.push(new TableRow({ children: [cell(left(g.titulo, { bold: true, size: 17 }, 200), { columnSpan: 2, borders: { bottom: THIN } })] }));
         for (const l of g.lineas) trs.push(twoCol(left(l.concepto, { size: 16 }, 500), right(fmt(l.importe, currency), { size: 16 })));
-        if (g.pie) trs.push(twoCol(left(g.pie.texto, { bold: true, size: 16, color: 'B91C1C' }, 500), right(fmt(g.pie.importe, currency), { bold: true, size: 16, color: 'B91C1C' }), { right: { borders: { top: THIN } } }));
+        if (g.pie) {
+          const pc = g.pie.deuda ? 'B91C1C' : '000000';
+          trs.push(twoCol(left(g.pie.texto, { bold: true, size: 16, color: pc }, 500), right(fmt(g.pie.importe, currency), { bold: true, size: 16, color: pc }), { right: { borders: { top: THIN } } }));
+        }
       }
       if (sec.total) {
         const col = sec.total.deuda ? 'B91C1C' : '000000';
@@ -401,7 +405,7 @@ const boxHTML = (box, currency) => {
     for (const g of sec.grupos) {
       html += `<tr><td colspan="2" style="padding:6px 20px 2px"><strong>${escHtml(g.titulo)}</strong><div style="border-bottom:1px solid #E6E6E6;margin-top:2px"></div></td></tr>`;
       for (const l of g.lineas) html += tr(escHtml(l.concepto), fmt(l.importe, currency), 'color:#333', 'padding-left:32px;');
-      if (g.pie) html += tr(escHtml(g.pie.texto), fmt(g.pie.importe, currency), 'font-weight:bold;color:#B91C1C', 'padding-left:32px;');
+      if (g.pie) html += tr(escHtml(g.pie.texto), fmt(g.pie.importe, currency), `font-weight:bold;color:${g.pie.deuda ? '#B91C1C' : '#000'}`, 'padding-left:32px;');
     }
     if (sec.total) {
       html += tr(escHtml(sec.total.texto), fmt(sec.total.importe, currency), `font-weight:bold;font-size:9.5pt;border-top:1.5px solid #333;color:${sec.total.deuda ? '#B91C1C' : '#000'}`);

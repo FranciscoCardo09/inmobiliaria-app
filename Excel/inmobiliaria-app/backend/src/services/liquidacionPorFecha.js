@@ -606,6 +606,8 @@ const liquidacionBox = (row) => {
       grupos: row.porMes.map((m) => ({
         titulo: m.periodLabel,
         lineas: m.renglones.map((l) => ({ concepto: l.concepto, importe: l.importe, tipo: l.tipo })),
+        // Total de lo pagado para ese mes (pedido del usuario 2026-12-04).
+        pie: { texto: `Total ${m.periodLabel}`, importe: m.subtotal },
       })),
       total: { texto: 'Total cobrado en el mes', importe: row.totalCobrado },
       nota: row.saldoAFavorGenerado > 0.005 ? { texto: 'Saldo a favor', importe: row.saldoAFavorGenerado } : null,
@@ -619,7 +621,7 @@ const liquidacionBox = (row) => {
       grupos: row.deudas.map((d) => ({
         titulo: d.periodLabel,
         lineas: d.renglones.map((l) => ({ concepto: l.concepto, importe: l.importe, tipo: l.tipo })),
-        pie: { texto: 'Debe', importe: d.debe },
+        pie: { texto: 'Debe', importe: d.debe, deuda: true },
       })),
       total: { texto: 'Total adeudado', importe: row.totalAdeudado, deuda: true },
     });
@@ -644,7 +646,7 @@ const liquidacionDisplayLines = (row) => {
     for (const g of sec.grupos) {
       out.push({ kind: 'mes', text: g.titulo });
       for (const l of g.lineas) out.push({ kind: 'renglon', text: l.concepto, importe: l.importe, tipo: l.tipo });
-      if (g.pie) out.push({ kind: 'debe', text: g.pie.texto, importe: g.pie.importe });
+      if (g.pie) out.push({ kind: g.pie.deuda ? 'debe' : 'subtotal', text: g.pie.texto, importe: g.pie.importe });
     }
     out.push({ kind: 'total', text: sec.total.texto, importe: sec.total.importe, deuda: !!sec.total.deuda });
     if (sec.nota) out.push({ kind: 'nota', text: sec.nota.texto, importe: sec.nota.importe });
