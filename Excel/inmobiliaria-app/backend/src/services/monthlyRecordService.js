@@ -485,6 +485,46 @@ const computeRecordLiveFigures = async (record, contract, holidays, { debtPreloa
 };
 
 /**
+ * ¿Control Mensual muestra este contrato en el mes? FUENTE ÚNICA (la usan la pantalla y la
+ * Liquidación). Devuelve null si no, o { monthNumber, isPenaltyRecord?, isPostExpiry?, canCreate }.
+ * Mismas reglas de siempre: rango del contrato; el mes siguiente a la rescisión es el de la
+ * multa; un contrato vencido (no renovado ni rescindido) tiene un mes extra sólo de servicios.
+ * El llamador filtra antes los contratos `active || renewedAt`.
+ */
+const controlMensualSlot = (contract, month, year) => {
+  const monthNumber = getMonthNumber(contract, month, year);
+
+  // Check if this period is the penalty month for a rescinded contract (only relevant for active contracts)
+  if (contract.active && contract.rescindedAt) {
+    const penaltyPeriod = getRescissionPenaltyPeriod(contract);
+    if (penaltyPeriod && penaltyPeriod.penaltyMonth === month && penaltyPeriod.penaltyYear === year) {
+      const rescDate = new Date(contract.rescindedAt);
+      const rescMonthNumber = getMonthNumber(contract, rescDate.getMonth() + 1, rescDate.getFullYear());
+      return { monthNumber: rescMonthNumber + 1, isPenaltyRecord: true, canCreate: true };
+    }
+  }
+
+  if (!isContractInRangeForMonth(contract, monthNumber)) {
+    // Mes extra post-vencimiento (mes vencido de servicios): el mes calendario
+    // siguiente al último mes del contrato. Alquiler $0, solo se cobran los
+    // servicios del último mes (se pagan a mes vencido). No aplica a contratos
+    // renovados (continúan con un contrato nuevo) ni rescindidos (ya tienen su
+    // mes de penalidad).
+    const endMonth = contract.startMonth + contract.durationMonths - 1;
+    if (
+      monthNumber === endMonth + 1 &&
+      contract.active &&
+      !contract.renewedAt &&
+      !contract.rescindedAt
+    ) {
+      return { monthNumber, isPostExpiry: true, canCreate: true };
+    }
+    return null;
+  }
+  return { monthNumber, isPenaltyRecord: false, canCreate: canCreateRecordForContract(contract) };
+};
+
+/**
  * Get or create monthly records for all active contracts in a group for a given period.
  * This is the core auto-generation function.
  *
@@ -530,42 +570,8 @@ const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
   // Active contracts may create new records; renewed contracts only READ existing ones.
   const activeContracts = [];
   for (const contract of contracts) {
-    const monthNumber = getMonthNumber(contract, month, year);
-
-    // Check if this period is the penalty month for a rescinded contract (only relevant for active contracts)
-    if (contract.active && contract.rescindedAt) {
-      const penaltyPeriod = getRescissionPenaltyPeriod(contract);
-      if (penaltyPeriod && penaltyPeriod.penaltyMonth === month && penaltyPeriod.penaltyYear === year) {
-        const rescDate = new Date(contract.rescindedAt);
-        const rescMonthNumber = getMonthNumber(contract, rescDate.getMonth() + 1, rescDate.getFullYear());
-        activeContracts.push({ contract, monthNumber: rescMonthNumber + 1, isPenaltyRecord: true, canCreate: true });
-        continue;
-      }
-    }
-
-    if (!isContractInRangeForMonth(contract, monthNumber)) {
-      // Mes extra post-vencimiento (mes vencido de servicios): el mes calendario
-      // siguiente al último mes del contrato. Alquiler $0, solo se cobran los
-      // servicios del último mes (se pagan a mes vencido). No aplica a contratos
-      // renovados (continúan con un contrato nuevo) ni rescindidos (ya tienen su
-      // mes de penalidad).
-      const endMonth = contract.startMonth + contract.durationMonths - 1;
-      if (
-        monthNumber === endMonth + 1 &&
-        contract.active &&
-        !contract.renewedAt &&
-        !contract.rescindedAt
-      ) {
-        activeContracts.push({ contract, monthNumber, isPostExpiry: true, canCreate: true });
-      }
-      continue;
-    }
-    activeContracts.push({
-      contract,
-      monthNumber,
-      isPenaltyRecord: false,
-      canCreate: canCreateRecordForContract(contract),
-    });
+    const slot = controlMensualSlot(contract, month, year);
+    if (slot) activeContracts.push({ contract, ...slot });
   }
 
   if (activeContracts.length === 0) return [];
@@ -1970,6 +1976,7 @@ const getMonthlyRecordById = async (groupId, id) => {
 
 module.exports = {
   computeRecordLiveFigures,
+  controlMensualSlot,
   getOrCreateMonthlyRecords,
   recalculateMonthlyRecord,
   recalculateMultipleRecords,

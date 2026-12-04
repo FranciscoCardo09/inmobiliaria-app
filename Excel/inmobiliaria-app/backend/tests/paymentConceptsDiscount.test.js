@@ -157,7 +157,17 @@ test('conceptos - si el descuento cubre TODO lo adeudado, el pago es sobrepago',
 
 // ── el efecto real en plata: los conceptos nuevos llegan bien a honorarios ──
 
-const { buildLiquidacionFromRecord } = require('../src/services/reportDataService');
+// Honorarios con la Liquidación por fecha de pago (buildPagadoDelMes + calcHonorarios): el mismo
+// cálculo que el reporte, a partir de los conceptos que acaba de grabar el motor de pagos.
+const { buildPagadoDelMes, calcHonorarios } = require('../src/services/liquidacionPorFecha');
+const honorariosDelRecord = (record) => {
+  const txs = record.transactions.map((t, i) => ({ id: `t${i}`, createdAt: t.paymentDate, ...t }));
+  const rec = { ...record, transactions: txs };
+  const p = buildPagadoDelMes(rec, txs, record.contract, new Date(record.periodYear, record.periodMonth - 1, 1));
+  const cobrado = { ...p.cobrado, alquilerHonorarios: Math.round((p.cobrado.alquiler + p.cobrado.bonificacion) * 100) / 100 };
+  const h = calcHonorarios({ totalCobrado: p.cash, cobrado }, { honorariosPercent: 10 });
+  return { subtotalAlquileresCobrado: h.baseHonorarios, honorariosCobrado: h.monto };
+};
 
 test('honorarios - un pago parcial con descuento deja de inflar la base del alquiler', async () => {
   const prisma = makeFakePrisma();
@@ -193,7 +203,7 @@ test('honorarios - un pago parcial con descuento deja de inflar la base del alqu
     },
   };
   const empresa = { nombre: 'Test', subtitulo:'', direccion:'', ciudad:'', telefono:'', email:'', cuit:'', currency:'ARS', banco:{} };
-  const r = await buildLiquidacionFromRecord(record, empresa, 7, 2026, { honorariosPercent: 10, holidays: [] });
+  const r = honorariosDelRecord(record);
 
   assert.strictEqual(r.subtotalAlquileresCobrado, 262503, 'base de honorarios = alquiler realmente cobrado');
   assert.strictEqual(r.honorariosCobrado, 26250.3, '10% de 262.503, no de 300.000');
@@ -237,7 +247,7 @@ test('honorarios - con BONIFICACION el gross-up sigue devolviendo la base al alq
   const prisma = makeFakePrisma();
   const svc = makeService(prisma);
   // Mismo mes de Godoy pero con el ajuste como BONIFICACION (que NO resta base de
-  // honorarios): el gross-up de reportDataService escala el alquiler realmente cobrado
+  // honorarios): la bonificación vuelve a la base en proporción al alquiler realmente cobrado
   // por bruto/neto. Antes del fix la base daba 366.466,85 porque `paidAlquiler` se
   // llevaba tambien los impuestos.
   await makeRecord(prisma, { rentAmount: 680000, services: [
@@ -266,7 +276,7 @@ test('honorarios - con BONIFICACION el gross-up sigue devolviendo la base al alq
     },
   };
   const empresa = { nombre:'Test', subtitulo:'', direccion:'', ciudad:'', telefono:'', email:'', cuit:'', currency:'ARS', banco:{} };
-  const r = await buildLiquidacionFromRecord(record, empresa, 7, 2026, { honorariosPercent: 10, holidays: [] });
+  const r = honorariosDelRecord(record);
 
   // 262.503 realmente imputados a alquiler, escalados 680.000/556.667.
   const esperado = Math.round((262503 * 680000 / (680000 - 123333)) * 100) / 100;
@@ -314,7 +324,7 @@ async function liquidacionCon({ rentAmount, services, amountPaid, concepts, puni
     },
   };
   const empresa = { nombre:'T', subtitulo:'', direccion:'', ciudad:'', telefono:'', email:'', cuit:'', currency:'ARS', banco:{} };
-  return buildLiquidacionFromRecord(record, empresa, 7, 2026, { honorariosPercent: 10, holidays: [] });
+  return honorariosDelRecord(record);
 }
 
 const svcDesc = [

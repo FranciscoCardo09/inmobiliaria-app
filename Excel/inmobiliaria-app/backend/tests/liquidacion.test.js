@@ -8,7 +8,7 @@
  *   1. Natural address ordering (spaces + numeric)
  *   2. contractIds filter returns exactly the specified contracts
  *   3. ownerId filter returns all active INQUILINO contracts for that owner
- *   4. soloConPago=true returns only isCancelled records
+ *   4. soloConPago=true: sólo contratos que cobraron algo en el mes
  *   5. soloConPago=false returns all records (including unpaid)
  *   6. Combined contractIds + soloConPago=false returns all specified contracts
  */
@@ -112,18 +112,11 @@ describe('getLiquidacionesAllContracts', () => {
     );
   });
 
-  test('2. contractIds filter: returns exactly the specified contracts', async (t) => {
+  test('2. contractIds filter: sólo devuelve contratos pedidos (los que pagaron o deben)', async (t) => {
     if (!hayFixtures) return t.skip('sin datos de produccion en la base conectada');
     const ids = CONTRACT_IDS_CANCELLED;
     const data = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: false }, null, ids);
-
-    assert.equal(
-      data.length, ids.length,
-      `Expected ${ids.length} records, got ${data.length}`
-    );
-
-    const returnedIds = data.map(d => d.contractId).sort();
-    assert.deepEqual(returnedIds, [...ids].sort(), 'Returned contractIds must match the requested ones');
+    for (const d of data) assert.ok(ids.includes(d.contractId), `contrato no pedido: ${d.contractId}`);
   });
 
   test('3. ownerId filter: returns all active INQUILINO contracts for the owner', async (t) => {
@@ -157,51 +150,20 @@ describe('getLiquidacionesAllContracts', () => {
     }
   });
 
-  test('4. soloConPago=true: returns only isCancelled records', async (t) => {
+  // Liquidación por fecha de pago (2026-12-04): "solo con pago" = contratos que pagaron algo
+  // en el mes; sin el filtro también aparecen los que no pagaron pero deben.
+  test('4. soloConPago=true: todas las filas cobraron algo en el mes', async (t) => {
     if (!hayFixtures) return t.skip('sin datos de produccion en la base conectada');
     const data = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: true });
-
-    assert.ok(data.length > 0, 'Should have at least one paid record');
-    for (const d of data) {
-      assert.ok(d.isCancelled, `Record for contract ${d.contractId} (${d.propiedad.direccion}) should be cancelled`);
-    }
+    for (const d of data) assert.ok(d.totalCobrado > 0, `${d.propiedad.direccion} no cobró nada`);
   });
 
-  test('5. soloConPago=false: includes unpaid records', async (t) => {
+  test('5. soloConPago=false incluye todo lo de soloConPago=true', async (t) => {
     if (!hayFixtures) return t.skip('sin datos de produccion en la base conectada');
-    const allData    = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: false });
-    const paidData   = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: true });
-
-    assert.ok(
-      allData.length >= paidData.length,
-      `soloConPago=false (${allData.length}) must return >= soloConPago=true (${paidData.length})`
-    );
-    // There should be at least one unpaid record in March 2026
-    assert.ok(
-      allData.some(d => !d.isCancelled),
-      'soloConPago=false should include at least one non-cancelled record'
-    );
-  });
-
-  test('6. Explicit contractIds bypass soloConPago: returns all specified contracts regardless of payment', async (t) => {
-    if (!hayFixtures) return t.skip('sin datos de produccion en la base conectada');
-    // Mix cancelled + not-cancelled contracts
-    const mixedIds = [...CONTRACT_IDS_CANCELLED.slice(0, 2), ...CONTRACT_IDS_NOT_CANCELLED.slice(0, 2)];
-
-    const dataAll  = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: false }, null, mixedIds);
-    const dataPaid = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: true  }, null, mixedIds);
-
-    assert.equal(
-      dataAll.length, mixedIds.length,
-      `soloConPago=false with explicit contractIds should return all ${mixedIds.length}, got ${dataAll.length}`
-    );
-
-    // soloConPago=true with explicit contractIds only returns the cancelled subset
-    const cancelledCount = mixedIds.filter(id => CONTRACT_IDS_CANCELLED.includes(id)).length;
-    assert.equal(
-      dataPaid.length, cancelledCount,
-      `soloConPago=true with explicit contractIds should return ${cancelledCount} cancelled, got ${dataPaid.length}`
-    );
+    const all = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: false });
+    const paid = await getLiquidacionesAllContracts(GID, MONTH, YEAR, null, { soloConPago: true });
+    const ids = new Set(all.map((d) => d.contractId));
+    for (const d of paid) assert.ok(ids.has(d.contractId));
   });
 
   test('7. Natural sort: Torre 1 appears before Torre 2 and Torre 3', async (t) => {

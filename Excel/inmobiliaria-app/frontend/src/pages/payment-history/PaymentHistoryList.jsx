@@ -129,6 +129,14 @@ const TransactionDetailRow = ({ tx }) => {
   )
 }
 
+/** Inquilino(s) del contrato: contratos con varios inquilinos no tienen `tenant` directo. */
+function tenantOf(contract) {
+  const list = contract?.contractTenants?.length
+    ? contract.contractTenants.map((ct) => ct.tenant)
+    : (contract?.tenant ? [contract.tenant] : [])
+  return { name: list.map((t) => t.name).join(' / '), dni: list[0]?.dni || '' }
+}
+
 export default function PaymentHistoryList() {
   const navigate = useNavigate()
   const { groups, currentGroupId } = useAuthStore()
@@ -160,13 +168,13 @@ export default function PaymentHistoryList() {
     return f
   }, [periodMonth, periodYear, methodFilter, categoryFilter, tenantFilter, search, showAllMonths])
 
-  const { transactions, isLoading, deleteTransaction, isDeleting } = usePaymentTransactions(groupId, filters)
+  const { transactions, total, totalAmount, isLoading, deleteTransaction, isDeleting } = usePaymentTransactions(groupId, filters)
   const { categories } = useCategories(groupId)
   const { tenants } = useTenants(groupId)
 
   const handleDelete = (e, tx) => {
     e.stopPropagation()
-    const tenantName = tx.monthlyRecord?.contract?.tenant?.name || 'Desconocido'
+    const tenantName = tenantOf(tx.monthlyRecord?.contract).name || 'Desconocido'
     if (!window.confirm(`¿Eliminar transacción de ${tenantName} por $${tx.amount?.toLocaleString('es-AR')}?`)) return
     deleteTransaction(tx.id)
   }
@@ -182,7 +190,11 @@ export default function PaymentHistoryList() {
   }, [])
 
   // Totals
-  const totalPaid = useMemo(() => transactions.reduce((s, t) => s + (t.amount || 0), 0), [transactions])
+  // El total sale del servidor (todo el filtro); la suma local queda como respaldo.
+  const totalPaid = useMemo(
+    () => (totalAmount != null ? totalAmount : transactions.reduce((s, t) => s + (t.amount || 0), 0)),
+    [totalAmount, transactions],
+  )
 
   if (isLoading) return <LoadingPage />
 
@@ -326,7 +338,8 @@ export default function PaymentHistoryList() {
         {/* Quick filter info */}
         {!showAllMonths && (
           <div className="mt-2 text-sm text-base-content/60">
-            Mostrando pagos de <strong>{MONTH_NAMES[periodMonth - 1]} {periodYear}</strong>
+            Mostrando pagos con fecha en <strong>{MONTH_NAMES[periodMonth - 1]} {periodYear}</strong>
+            <span className="ml-1 text-xs">(lo que entró en el mes; la columna Período dice a qué mes corresponde cada pago)</span>
             <button
               className="link link-primary ml-2 text-sm"
               onClick={() => setShowAllMonths(true)}
@@ -375,7 +388,7 @@ export default function PaymentHistoryList() {
                 {transactions.map((tx) => {
                   const record = tx.monthlyRecord || {}
                   const contract = record.contract || {}
-                  const tenant = contract.tenant || {}
+                  const tenant = tenantOf(contract)
                   const property = contract.property || {}
 
                   return (
@@ -442,7 +455,7 @@ export default function PaymentHistoryList() {
           <div className="border-t border-base-300 mt-4 pt-4 flex flex-wrap gap-4 justify-end text-sm">
             <div>
               <span className="text-base-content/60">Transacciones: </span>
-              <span className="font-bold">{transactions.length}</span>
+              <span className="font-bold">{total || transactions.length}</span>
             </div>
             <div>
               <span className="text-base-content/60">Total cobrado: </span>

@@ -14,7 +14,7 @@ const prisma = require('./prismaClient');
 const { seedScenario, createMonthlyRecord, cleanupGroup } = require('./fixtures');
 const { getLiquidacionesAllContracts } = require('../../src/services/reportDataService');
 
-test('Deudas Acumuladas: ajustePercent viene seteado cuando el mes de la deuda tuvo ajuste', async (t) => {
+test('Deudas Acumuladas: el alquiler de la deuda muestra el ajuste cuando ese mes tuvo ajuste', async (t) => {
   const { group, contract, monthlyRecord: oldRecord } = await seedScenario(prisma, {
     monthlyRecord: { monthNumber: 1, periodMonth: 1, periodYear: 2026, status: 'PARTIAL', amountPaid: 0 },
   });
@@ -61,16 +61,18 @@ test('Deudas Acumuladas: ajustePercent viene seteado cuando el mes de la deuda t
     const liq = all.find((item) => item.contractId === contract.id);
     assert.ok(liq, 'debe existir una liquidación para este contrato en el array devuelto');
 
-    const pendiente = liq.deudasUnificadas.find((d) => d.estado === 'PENDIENTE');
-
-    assert.ok(pendiente, 'debe existir un mes PENDIENTE (la deuda de Enero)');
-    assert.strictEqual(pendiente.ajustePercent, 15, `ajustePercent debía ser 15, fue ${pendiente.ajustePercent}`);
+    // Liquidación por fecha de pago: la deuda de Enero va en el bloque "Deudas" y su renglón de
+    // alquiler lleva el ajuste de ese mes.
+    const enero = liq.deudas.find((d) => d.periodMonth === 1 && d.periodYear === 2026);
+    assert.ok(enero, 'debe aparecer la deuda de Enero');
+    const alquiler = enero.renglones.find((l) => l.tipo === 'ALQUILER');
+    assert.match(alquiler.concepto, /ajuste 15%/, `el alquiler debía decir el ajuste: ${alquiler.concepto}`);
   } finally {
     await cleanupGroup(prisma, group.id);
   }
 });
 
-test('Deudas Acumuladas: ajustePercent es null cuando no hubo ajuste ese mes', async (t) => {
+test('Deudas Acumuladas: sin ajuste ese mes el alquiler de la deuda no lleva sufijo', async (t) => {
   const { group, contract, monthlyRecord: oldRecord } = await seedScenario(prisma, {
     monthlyRecord: { monthNumber: 1, periodMonth: 1, periodYear: 2026, status: 'PARTIAL', amountPaid: 0 },
   });
@@ -104,10 +106,10 @@ test('Deudas Acumuladas: ajustePercent es null cuando no hubo ajuste ese mes', a
     const liq = all.find((item) => item.contractId === contract.id);
     assert.ok(liq, 'debe existir una liquidación para este contrato en el array devuelto');
 
-    const pendiente = liq.deudasUnificadas.find((d) => d.estado === 'PENDIENTE');
-
-    assert.ok(pendiente, 'debe existir un mes PENDIENTE (la deuda de Enero)');
-    assert.strictEqual(pendiente.ajustePercent, null);
+    const enero = liq.deudas.find((d) => d.periodMonth === 1 && d.periodYear === 2026);
+    assert.ok(enero, 'debe aparecer la deuda de Enero');
+    const alquiler = enero.renglones.find((l) => l.tipo === 'ALQUILER');
+    assert.strictEqual(alquiler.concepto, 'Alquiler', 'sin ajuste ese mes, sin sufijo');
   } finally {
     await cleanupGroup(prisma, group.id);
   }

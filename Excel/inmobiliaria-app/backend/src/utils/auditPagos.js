@@ -201,7 +201,13 @@ const auditRecord = (record, live = null) => {
   }
   for (const [day, list] of byDay) {
     const withPun = list.filter((t) => (t.concepts || []).some((c) => c.type === 'PUNITORIOS' && c.amount > 0));
-    if (withPun.length > 1) add('A7', `${withPun.length} recibos el ${day} cobran mora (revisar doble cobro)`, 0);
+    if (withPun.length > 1) {
+      // Varios recibos del mismo día pueden repartirse la mora; es doble cobro sólo si entre
+      // todos cobran más que la mora adeudada ese día (el `punitoryAmount` más alto de ellos).
+      const cobrada = withPun.reduce((acc, t) => acc + t.concepts.filter((c) => c.type === 'PUNITORIOS').reduce((a, c) => a + c.amount, 0), 0);
+      const adeudada = Math.max(...withPun.map((t) => t.punitoryAmount || 0));
+      if (cobrada > adeudada + TOL) add('A7', `${withPun.length} recibos el ${day} cobran mora $${round2(cobrada)} > mora adeudada ese día $${adeudada}`, cobrada - adeudada);
+    }
   }
 
   // A8 — en un pago del mes (no espejo), la mora cobrada no supera la mora adeudada a esa fecha.

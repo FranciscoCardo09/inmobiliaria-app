@@ -503,7 +503,7 @@ const sendOwnerReport = async (groupId, ownerIds, reportType, periodMonth, perio
     select: { id: true, name: true, email: true, phone: true },
   });
 
-  const { honorariosPercent, gastosAMiCargo, contractIds } = options;
+  const { honorariosPercent, gastosAMiCargo, descuentosAlquiler, contractIds } = options;
 
   const reportOptions = {};
   if (honorariosPercent && parseFloat(honorariosPercent) > 0) {
@@ -511,6 +511,9 @@ const sendOwnerReport = async (groupId, ownerIds, reportType, periodMonth, perio
   }
   if (gastosAMiCargo) {
     reportOptions.gastosAMiCargo = gastosAMiCargo;
+  }
+  if (descuentosAlquiler) {
+    reportOptions.descuentosAlquiler = descuentosAlquiler;
   }
   const contractIdArray = contractIds
     ? (Array.isArray(contractIds) ? contractIds : contractIds.split(',').filter(Boolean))
@@ -538,7 +541,10 @@ const sendOwnerReport = async (groupId, ownerIds, reportType, periodMonth, perio
       const liquidacionData = await getLiquidacionesAllContracts(
         groupId, periodMonth, periodYear, null, reportOptions, owner.id, contractIdArray
       );
-      const totalIncome = liquidacionData.reduce((s, d) => s + (d.total || 0), 0);
+      // Lo COBRADO en el mes para las propiedades del dueño (por fecha de pago, igual que la
+      // Liquidación), sin el sobrepago que quedó como saldo a favor del inquilino. Antes sumaba
+      // `total`, que eran los CARGOS del período, no la plata que entró.
+      const totalIncome = liquidacionData.reduce((s, d) => s + (d.totalCobrado || 0) - (d.saldoAFavorGenerado || 0), 0);
       const commission = liquidacionData.reduce((s, d) => s + (d.honorarios?.monto || 0), 0);
       const netAmount = totalIncome - commission;
       notifContent = templates.ownerReportTemplate(owner, {

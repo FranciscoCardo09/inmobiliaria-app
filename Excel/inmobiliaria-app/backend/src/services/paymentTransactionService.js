@@ -644,36 +644,26 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
  * Get payment history with filters
  */
 const getPaymentHistory = async (groupId, filters = {}) => {
-  const { contractId, month, year, paymentMethod, tenantId, categoryId, search, limit = 50, offset = 0 } = filters;
+  const { contractId, month, year, paymentMethod, tenantId, categoryId, search, limit, offset = 0 } = filters;
 
   const where = { groupId };
 
-  if (contractId) {
-    where.monthlyRecord = { contractId };
+  // Pestaña Pagos = lo que ENTRÓ en el mes: filtro por FECHA DE PAGO (2026-12-04, pedido del
+  // usuario), la misma ventana que usa la Liquidación (`monthRange`). Antes filtraba por el mes
+  // al que se imputaba el pago: un pago de marzo de una deuda de enero aparecía en enero.
+  if (month && year) {
+    const { monthRange } = require('./liquidacionPorFecha');
+    where.paymentDate = monthRange(parseInt(month), parseInt(year));
+  } else if (year) {
+    where.paymentDate = { gte: new Date(parseInt(year), 0, 1), lte: new Date(parseInt(year), 11, 31, 23, 59, 59, 999) };
   }
-  if (month || year) {
+  const contract = {};
+  if (tenantId) contract.OR = [{ tenantId }, { contractTenants: { some: { tenantId } } }];
+  if (categoryId) contract.property = { categoryId };
+  if (contractId || Object.keys(contract).length) {
     where.monthlyRecord = {
-      ...where.monthlyRecord,
-      ...(month && { periodMonth: parseInt(month) }),
-      ...(year && { periodYear: parseInt(year) }),
-    };
-  }
-  if (tenantId) {
-    where.monthlyRecord = {
-      ...where.monthlyRecord,
-      contract: {
-        ...(where.monthlyRecord?.contract || {}),
-        tenantId,
-      },
-    };
-  }
-  if (categoryId) {
-    where.monthlyRecord = {
-      ...where.monthlyRecord,
-      contract: {
-        ...(where.monthlyRecord?.contract || {}),
-        property: { categoryId },
-      },
+      ...(contractId ? { contractId } : {}),
+      ...(Object.keys(contract).length ? { contract } : {}),
     };
   }
   if (paymentMethod) {
@@ -682,12 +672,16 @@ const getPaymentHistory = async (groupId, filters = {}) => {
   if (search) {
     where.OR = [
       { monthlyRecord: { contract: { tenant: { name: { contains: search, mode: 'insensitive' } } } } },
+      { monthlyRecord: { contract: { contractTenants: { some: { tenant: { name: { contains: search, mode: 'insensitive' } } } } } } },
       { monthlyRecord: { contract: { property: { address: { contains: search, mode: 'insensitive' } } } } },
       { receiptNumber: { contains: search, mode: 'insensitive' } },
     ];
   }
 
-  const [transactions, total] = await Promise.all([
+  // Sin tope cuando se pide un mes (antes cortaba en 50 y el "Total cobrado" de la pantalla
+  // sumaba sólo esas 50 filas). Con `limit` explícito se pagina como siempre.
+  const take = limit != null ? parseInt(limit) : (month && year ? undefined : 50);
+  const [transactions, total, sum] = await Promise.all([
     prisma.paymentTransaction.findMany({
       where,
       include: {
@@ -697,6 +691,7 @@ const getPaymentHistory = async (groupId, filters = {}) => {
             contract: {
               include: {
                 tenant: { select: { id: true, name: true, dni: true } },
+                contractTenants: { include: { tenant: { select: { id: true, name: true, dni: true } } }, orderBy: { isPrimary: 'desc' } },
                 property: {
                   select: {
                     id: true,
@@ -709,14 +704,16 @@ const getPaymentHistory = async (groupId, filters = {}) => {
           },
         },
       },
-      orderBy: { createdAt: 'desc' },
-      take: parseInt(limit),
+      orderBy: [{ paymentDate: 'desc' }, { createdAt: 'desc' }],
+      ...(take != null ? { take } : {}),
       skip: parseInt(offset),
     }),
     prisma.paymentTransaction.count({ where }),
+    prisma.paymentTransaction.aggregate({ where, _sum: { amount: true } }),
   ]);
 
-  return { transactions, total };
+  // Total cobrado de TODO el filtro (no sólo de la página): el mismo número que la Liquidación.
+  return { transactions, total, totalAmount: round2(sum._sum.amount || 0) };
 };
 
 /**

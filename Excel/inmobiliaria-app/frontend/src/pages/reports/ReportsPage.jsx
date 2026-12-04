@@ -4,7 +4,6 @@ import { useAuthStore } from '../../stores/authStore'
 import { numeroATexto } from '../../utils/formatters'
 import { useContracts } from '../../hooks/useContracts'
 import { useOwners } from '../../hooks/useOwners'
-import { useProperties } from '../../hooks/useProperties'
 import {
   useLiquidacion,
   useLiquidacionAll,
@@ -140,43 +139,41 @@ export default function ReportsPage() {
 // LIQUIDACION TAB - Modern Design with Property Multi-Select
 // ============================================
 
-// Helper: compute effective honorarios for a single contract given local gastos selections
+// Honorarios de un contrato con lo elegido en pantalla (gastos a mi cargo, descuento manual, %).
+// Misma regla que el backend (liquidacionPorFecha.js): % sobre alquiler + punitorios cubiertos
+// en el mes (DESCUENTO resta, BONIFICACION no), menos el descuento manual; sin cobros, $0.
 function computeHonorariosLocal(data, gastosState, honPct, descuentosAlquilerState) {
   const sel = gastosState[data.contractId] || {}
   const selectedIds = sel.serviceIds || []
   const extras = sel.extras || []
   const pct = parseFloat(honPct) || 0
+  if (data.sinCobros) return null
+  if (selectedIds.length === 0 && extras.length === 0 && pct <= 0) return null
 
-  const hasAny = selectedIds.length > 0 || extras.length > 0 || pct > 0
-  if (!hasAny) return null
-
-  // Services selected as "paid by me" — base cost only, no extra commission
   const gastosItems = []
   for (const svc of (data.serviciosDisponibles || [])) {
-    if (!selectedIds.includes(svc.id)) continue
-    gastosItems.push({ concepto: svc.concepto, importe: Math.abs(svc.importe) })
+    if (selectedIds.includes(svc.id)) gastosItems.push({ concepto: svc.concepto, importe: Math.abs(svc.importe) })
   }
-  for (const ex of extras) {
-    gastosItems.push({ concepto: ex.concepto || 'Extra', importe: parseFloat(ex.importe) || 0, isExtra: true })
-  }
+  for (const ex of extras) gastosItems.push({ concepto: ex.concepto || 'Extra', importe: parseFloat(ex.importe) || 0, isExtra: true })
 
-  // Honorarios: pct% of (subtotalAlquileresCobrado - descuento manual), misma base que usa
-  // el backend al generar el documento (same base as Total Alquileres Cobrados, que ya incluye
-  // el alquiler + punitorios de deudas viejas saldadas en el período). El descuento manual
-  // reduce SOLO la base de honorarios, no el "Total Alquileres Cobrados".
-  // Si no se cobró nada (ni el mes actual ni deudas anteriores) no se cobran honorarios
-  // ni gastos a mi cargo, aunque haya saldo a favor previo.
-  const cobroAlgo = (data.amountPaid || 0) > 0 || (data.cobradoOtrosPeriodos?.total || 0) > 0
   const descuentoManual = parseFloat(descuentosAlquilerState?.[data.contractId]) || 0
-  const honorariosBase = Math.max(0, (data.subtotalAlquileresCobrado || 0) - descuentoManual)
-  const montoAlquiler = (pct > 0 && cobroAlgo)
-    ? Math.max(0, Math.round(honorariosBase * pct / 100 * 100) / 100)
-    : 0
-  const totalGastosRaw = gastosItems.reduce((s, g) => s + g.importe, 0)
-  const totalGastos = cobroAlgo ? totalGastosRaw : 0
-  const monto = montoAlquiler + totalGastos
+  const alquiler = data.cobrado?.alquilerHonorarios ?? data.cobrado?.alquiler ?? 0
+  const base = Math.max(0, Math.round((alquiler + (data.cobrado?.punitorios || 0) - descuentoManual) * 100) / 100)
+  const montoAlquiler = Math.round(base * pct / 100 * 100) / 100
+  const totalGastos = gastosItems.reduce((s, g) => s + g.importe, 0)
+  return { porcentaje: pct, baseHonorarios: base, montoAlquiler, gastosAMiCargo: gastosItems, totalGastos, monto: montoAlquiler + totalGastos }
+}
 
-  return { porcentaje: pct, baseHonorarios: honorariosBase, montoAlquiler, gastosAMiCargo: gastosItems, totalGastos, monto }
+const metodoLabel = (m) => (m === 'TRANSFERENCIA' ? 'Transferencia' : m === 'EFECTIVO' ? 'Efectivo' : m)
+
+/** Renglón concepto / importe. */
+function Linea({ label, value, className = '', indent = 0 }) {
+  return (
+    <div className={`flex justify-between text-xs py-0.5 ${className}`} style={{ paddingLeft: indent }}>
+      <span>{label}</span>
+      <span className="tabular-nums whitespace-nowrap">{formatCurrency(value)}</span>
+    </div>
+  )
 }
 
 function LiquidacionTab({ groupId }) {
@@ -190,13 +187,10 @@ function LiquidacionTab({ groupId }) {
   const [gastosAMiCargo, setGastosAMiCargo] = useState({})
   // { [contractId]: number } — descuento manual sobre el alquiler para calcular honorarios
   const [descuentosAlquiler, setDescuentosAlquiler] = useState({})
-  // { [contractId]: { month, year } } — override de período por contrato (inquilino que paga atrasado)
-  const [periodOverrides, setPeriodOverrides] = useState({})
-  const [soloConPago, setSoloConPago] = useState(true)
+  const [soloConPago, setSoloConPago] = useState(false)
   const [showOwnerNotifyModal, setShowOwnerNotifyModal] = useState(false)
 
   const { contracts } = useContracts(groupId, { status: 'ACTIVE' })
-  const { properties } = useProperties(groupId, { isActive: true })
   const { owners } = useOwners(groupId)
   const { sendOwnerReport } = useNotifications(groupId)
   const { data: allData, isLoading, refetch, isFetching, dataUpdatedAt } = useLiquidacionAll(groupId, {
@@ -205,7 +199,6 @@ function LiquidacionTab({ groupId }) {
     contractIds: selectedContractIds.length > 0 ? selectedContractIds : undefined,
     ownerId: selectedOwnerId || undefined,
     soloConPago: false,
-    periodOverrides,
   })
   const { downloadPDFPost, downloadDOCXPost, downloadHTMLPost, downloadExcelPost } = useReportDownload(groupId)
 
@@ -218,195 +211,114 @@ function LiquidacionTab({ groupId }) {
     })
   }, [contracts])
 
-  // Always include all rows from the server — grand totals are computed via computeGrandTotals
-  // which counts only paid rows. soloConPago now controls UI visibility of unpaid rows only.
-  const filteredData = useMemo(() => allData || [], [allData])
-
-  // Build effective data applying local gastos selections for preview
-  // Services stay in conceptos and total unchanged — gastos only affect honorarios section
+  // Honorarios con lo elegido en pantalla (el backend recalcula igual al descargar).
   const effectiveData = useMemo(() => {
-    return filteredData.map(data => {
-      if (data.noData) return data
+    return (allData || []).map((data) => {
       const sel = gastosAMiCargo[data.contractId] || {}
-      const selectedIds = sel.serviceIds || []
-      const extras = sel.extras || []
-      const hasDescuento = !!descuentosAlquiler[data.contractId]
-      if (selectedIds.length === 0 && extras.length === 0 && !honorariosPercent && !hasDescuento) return data
+      const touched = (sel.serviceIds?.length || 0) > 0 || (sel.extras?.length || 0) > 0 || !!honorariosPercent || !!descuentosAlquiler[data.contractId]
+      if (!touched) return data
       const honorarios = computeHonorariosLocal(data, gastosAMiCargo, honorariosPercent, descuentosAlquiler)
       return { ...data, honorarios, honorariosCobrado: honorarios ? honorarios.monto : 0 }
     })
-  }, [filteredData, gastosAMiCargo, honorariosPercent, descuentosAlquiler])
+  }, [allData, gastosAMiCargo, honorariosPercent, descuentosAlquiler])
+  const visibleData = useMemo(() => effectiveData.filter((d) => !soloConPago || !d.sinCobros), [effectiveData, soloConPago])
 
   const buildPostBody = () => {
-    // Build gastosAMiCargo map for POST body
     const gastosBody = {}
     for (const [contractId, sel] of Object.entries(gastosAMiCargo)) {
       if ((sel.serviceIds?.length || 0) > 0 || (sel.extras?.length || 0) > 0) {
         gastosBody[contractId] = {
           serviceIds: sel.serviceIds || [],
-          extras: (sel.extras || []).map(e => ({ concepto: e.concepto, importe: parseFloat(e.importe) || 0 })),
-          comisionPercent: parseFloat(honorariosPercent) || 0,
+          extras: (sel.extras || []).map((e) => ({ concepto: e.concepto, importe: parseFloat(e.importe) || 0 })),
         }
       }
     }
-    // When contracts are explicitly selected, restrict to those only.
-    // Otherwise let the backend return all contracts for the period/owner —
-    // the export templates now handle the paid/unpaid split visually.
-    let contractIdsForDownload
-    if (selectedContractIds.length > 0) {
-      contractIdsForDownload = selectedContractIds
-    }
-
     const descuentosBody = {}
     for (const [contractId, val] of Object.entries(descuentosAlquiler)) {
       const n = parseFloat(val)
       if (n > 0) descuentosBody[contractId] = n
     }
-
-    // Solo overrides válidos (mes/año presentes)
-    const overridesBody = {}
-    for (const [contractId, o] of Object.entries(periodOverrides)) {
-      if (o && o.month && o.year) overridesBody[contractId] = { month: o.month, year: o.year }
-    }
-
     return {
       month, year,
       honorariosPercent: honorariosPercent ? parseFloat(honorariosPercent) : undefined,
-      contractIds: contractIdsForDownload,
+      contractIds: selectedContractIds.length > 0 ? selectedContractIds : undefined,
       ownerId: selectedOwnerId || undefined,
       gastosAMiCargo: Object.keys(gastosBody).length > 0 ? gastosBody : undefined,
       descuentosAlquiler: Object.keys(descuentosBody).length > 0 ? descuentosBody : undefined,
-      periodOverrides: Object.keys(overridesBody).length > 0 ? overridesBody : undefined,
+      soloConPago,
     }
   }
 
-  const handleDownloadPDF = () => downloadPDFPost('liquidacion-all/pdf', buildPostBody(), `liquidacion-${monthNames[month]?.toLowerCase()}-${year}.pdf`)
-  const handleDownloadDOCX = () => downloadDOCXPost('liquidacion-all/docx', buildPostBody(), `liquidacion-${monthNames[month]?.toLowerCase()}-${year}.docx`)
-  const handleDownloadHTML = () => downloadHTMLPost('liquidacion-all/html', buildPostBody(), `liquidacion-${monthNames[month]?.toLowerCase()}-${year}.html`)
-  const handleDownloadExcel = () => downloadExcelPost('liquidacion/excel', buildPostBody(), `liquidaciones-${monthNames[month]?.toLowerCase()}-${year}.xlsx`)
+  const fileBase = `liquidacion-${monthNames[month]?.toLowerCase()}-${year}`
+  const handleDownloadPDF = () => downloadPDFPost('liquidacion-all/pdf', buildPostBody(), `${fileBase}.pdf`)
+  const handleDownloadDOCX = () => downloadDOCXPost('liquidacion-all/docx', buildPostBody(), `${fileBase}.docx`)
+  const handleDownloadHTML = () => downloadHTMLPost('liquidacion-all/html', buildPostBody(), `${fileBase}.html`)
+  const handleDownloadExcel = () => downloadExcelPost('liquidacion/excel', buildPostBody(), `${fileBase}.xlsx`)
 
-  // Gastos state helpers
   const toggleService = (contractId, serviceId) => {
-    setGastosAMiCargo(prev => {
+    setGastosAMiCargo((prev) => {
       const cur = prev[contractId] || { serviceIds: [], extras: [] }
-      const ids = cur.serviceIds.includes(serviceId)
-        ? cur.serviceIds.filter(id => id !== serviceId)
-        : [...cur.serviceIds, serviceId]
+      const ids = cur.serviceIds.includes(serviceId) ? cur.serviceIds.filter((id) => id !== serviceId) : [...cur.serviceIds, serviceId]
       return { ...prev, [contractId]: { ...cur, serviceIds: ids } }
     })
   }
-
   const addExtra = (contractId) => {
-    setGastosAMiCargo(prev => {
+    setGastosAMiCargo((prev) => {
       const cur = prev[contractId] || { serviceIds: [], extras: [] }
       return { ...prev, [contractId]: { ...cur, extras: [...cur.extras, { id: Date.now(), concepto: '', importe: '' }] } }
     })
   }
-
   const updateExtra = (contractId, extraId, field, value) => {
-    setGastosAMiCargo(prev => {
+    setGastosAMiCargo((prev) => {
       const cur = prev[contractId] || { serviceIds: [], extras: [] }
-      return { ...prev, [contractId]: { ...cur, extras: cur.extras.map(e => e.id === extraId ? { ...e, [field]: value } : e) } }
+      return { ...prev, [contractId]: { ...cur, extras: cur.extras.map((e) => (e.id === extraId ? { ...e, [field]: value } : e)) } }
     })
   }
-
   const removeExtra = (contractId, extraId) => {
-    setGastosAMiCargo(prev => {
+    setGastosAMiCargo((prev) => {
       const cur = prev[contractId] || { serviceIds: [], extras: [] }
-      return { ...prev, [contractId]: { ...cur, extras: cur.extras.filter(e => e.id !== extraId) } }
+      return { ...prev, [contractId]: { ...cur, extras: cur.extras.filter((e) => e.id !== extraId) } }
     })
   }
 
-  // Override de período por contrato. Si el mes/año elegido coincide con el global, se borra el override.
-  const setContractPeriod = (contractId, newMonth, newYear) => {
-    setPeriodOverrides(prev => {
-      const next = { ...prev }
-      if (Number(newMonth) === Number(month) && Number(newYear) === Number(year)) {
-        delete next[contractId]
-      } else {
-        next[contractId] = { month: Number(newMonth), year: Number(newYear) }
-      }
-      return next
-    })
-  }
-  // Años disponibles para el selector (global ±2)
-  const overrideYearOptions = useMemo(() => {
-    const ys = new Set()
-    for (let y = year - 2; y <= year + 1; y++) ys.add(y)
-    Object.values(periodOverrides).forEach(o => o?.year && ys.add(o.year))
-    return Array.from(ys).sort((a, b) => a - b)
-  }, [year, periodOverrides])
+  const allPagos = useMemo(() => {
+    const list = []
+    for (const d of visibleData) for (const p of (d.pagos || [])) list.push({ ...p, inquilino: d.inquilino?.nombre })
+    return list.sort((a, b) => new Date(a.fecha) - new Date(b.fecha))
+  }, [visibleData])
 
-  const allTransactions = useMemo(() => {
-    const txns = []
-    for (const d of effectiveData) {
-      for (const t of (d.transacciones || [])) {
-        txns.push({ ...t, inquilino: t.inquilino || d.inquilino.nombre })
-      }
-    }
-    txns.sort((a, b) => new Date(a.fecha) - new Date(b.fecha))
-    return txns
-  }, [effectiveData])
-
-  const {
-    grandTotal,
-    grandPending,
-    grandSubtotalAlquileresPartial,
-    grandSubtotalAlquileresUnpaid,
-    grandServiciosCobrado,
-    grandPunitoriosCobrado,
-    grandAlquilerCobrado,
-    grandSaldoAFavor,
-    paidCount,
-    saldoCount,
-    partialCount,
-    unpaidCount,
-  } = useMemo(() => computeGrandTotals(effectiveData), [effectiveData])
+  const totals = useMemo(() => computeGrandTotals(visibleData), [visibleData])
+  const targetOwners = selectedOwnerId ? (owners || []).filter((o) => o.id === selectedOwnerId) : (owners || [])
+  const empresa = visibleData.find((d) => d.empresa)?.empresa
 
   return (
     <div className="space-y-4">
       <Card title="Liquidación Mensual">
+        <p className="text-xs text-base-content/60 -mt-1">
+          Muestra los pagos con <strong>fecha</strong> en el mes elegido (lo mismo que la pestaña Pagos), agrupados por el mes al que corresponden, y todo lo que cada inquilino sigue debiendo.
+        </p>
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 mt-2">
           <div>
             <label className="label"><span className="label-text text-xs">Mes</span></label>
             <select className="select select-bordered select-sm w-full" value={month} onChange={(e) => setMonth(parseInt(e.target.value))}>
-              {monthNames.slice(1).map((m, i) => (
-                <option key={i + 1} value={i + 1}>{m}</option>
-              ))}
+              {monthNames.slice(1).map((m, i) => (<option key={i + 1} value={i + 1}>{m}</option>))}
             </select>
           </div>
           <div>
             <label className="label"><span className="label-text text-xs">Año</span></label>
             <select className="select select-bordered select-sm w-full" value={year} onChange={(e) => setYear(parseInt(e.target.value))}>
-              {Array.from({ length: 6 }, (_, i) => new Date().getFullYear() - 2 + i).map((y) => (
-                <option key={y} value={y}>{y}</option>
-              ))}
+              {Array.from({ length: 6 }, (_, i) => new Date().getFullYear() - 2 + i).map((y) => (<option key={y} value={y}>{y}</option>))}
             </select>
           </div>
           <div>
             <label className="label"><span className="label-text text-xs">Honorarios %</span></label>
-            <input
-              type="number"
-              className="input input-bordered input-sm w-full"
-              placeholder="Ej: 5"
-              value={honorariosPercent}
-              onChange={(e) => setHonorariosPercent(e.target.value)}
-              min="0" max="100" step="0.5"
-            />
+            <input type="number" className="input input-bordered input-sm w-full" placeholder="Ej: 5" value={honorariosPercent}
+              onChange={(e) => setHonorariosPercent(e.target.value)} min="0" max="100" step="0.5" />
           </div>
         </div>
-        {/* Los números de este reporte se recalculan en el backend a partir de
-            servicios/pagos/deudas. Mostrar de cuándo son evita el malentendido
-            de mirar una respuesta cacheada creyendo que es el cálculo nuevo. */}
         <div className="flex items-center gap-2 mt-3">
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs gap-1"
-            onClick={() => refetch()}
-            disabled={isFetching}
-          >
-            <ArrowPathIcon className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
-            Actualizar
+          <button type="button" className="btn btn-ghost btn-xs gap-1" onClick={() => refetch()} disabled={isFetching}>
+            <ArrowPathIcon className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} /> Actualizar
           </button>
           {dataUpdatedAt > 0 && (
             <span className="text-xs text-base-content/60">
@@ -417,101 +329,53 @@ function LiquidacionTab({ groupId }) {
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
           <div>
             <label className="label"><span className="label-text text-xs font-semibold">Filtrar por contratos (opcional)</span></label>
-            <MultiSearchableSelect
-              options={contractOptions}
-              value={selectedContractIds}
-              onChange={setSelectedContractIds}
-              placeholder="Todos los contratos..."
-            />
+            <MultiSearchableSelect options={contractOptions} value={selectedContractIds} onChange={setSelectedContractIds} placeholder="Todos los contratos..." />
             {selectedContractIds.length > 0 && (
               <p className="text-xs text-base-content/60 mt-2">{selectedContractIds.length} contrato(s) seleccionado(s)</p>
             )}
           </div>
           <div>
-            <SearchableSelect
-              label="Filtrar por dueño (opcional)"
-              name="ownerId"
+            <SearchableSelect label="Filtrar por dueño (opcional)" name="ownerId"
               options={(owners || []).map((owner) => ({ value: owner.id, label: owner.name }))}
-              value={selectedOwnerId}
-              onChange={(e) => setSelectedOwnerId(e?.target?.value ?? e ?? '')}
-              placeholder="Todos los dueños..."
-            />
+              value={selectedOwnerId} onChange={(e) => setSelectedOwnerId(e?.target?.value ?? e ?? '')} placeholder="Todos los dueños..." />
           </div>
         </div>
         <div className="mt-3 flex items-center gap-2">
-          <input
-            type="checkbox"
-            id="soloConPago"
-            className="checkbox checkbox-sm checkbox-primary"
-            checked={soloConPago}
-            onChange={(e) => setSoloConPago(e.target.checked)}
-          />
-          <label htmlFor="soloConPago" className="text-sm cursor-pointer select-none">
-            Solo contratos con cancelación en este período
-          </label>
+          <input type="checkbox" id="soloConPago" className="checkbox checkbox-sm checkbox-primary" checked={soloConPago} onChange={(e) => setSoloConPago(e.target.checked)} />
+          <label htmlFor="soloConPago" className="text-sm cursor-pointer select-none">Solo contratos que pagaron algo en el mes</label>
         </div>
 
-        {/* Download buttons row */}
         <div className="mt-4 pt-3 border-t border-base-300">
           <p className="text-xs text-base-content/60 mb-2">Descargar liquidación</p>
           <div className="flex flex-wrap gap-2">
-            <Button onClick={handleDownloadPDF} className="btn-sm btn-neutral gap-1.5" disabled={!effectiveData || effectiveData.length === 0}>
-              <ArrowDownTrayIcon className="w-4 h-4" /> PDF
+            <Button onClick={handleDownloadPDF} className="btn-sm btn-neutral gap-1.5" disabled={visibleData.length === 0}><ArrowDownTrayIcon className="w-4 h-4" /> PDF</Button>
+            <Button onClick={handleDownloadDOCX} className="btn-sm btn-outline gap-1.5" disabled={visibleData.length === 0}><DocumentTextIcon className="w-4 h-4" /> DOCX</Button>
+            <Button onClick={handleDownloadHTML} className="btn-sm btn-outline gap-1.5" disabled={visibleData.length === 0}><CodeBracketIcon className="w-4 h-4" /> HTML</Button>
+            <Button onClick={handleDownloadExcel} className="btn-sm btn-outline gap-1.5" disabled={visibleData.length === 0}><TableCellsIcon className="w-4 h-4" /> Excel</Button>
+            <Button onClick={handleDownloadPDF} className="btn-sm btn-ghost gap-1.5" disabled={visibleData.length === 0}><PrinterIcon className="w-4 h-4" /> Imprimir</Button>
+            <Button onClick={() => setShowOwnerNotifyModal(true)} className="btn-sm btn-primary gap-1.5" disabled={visibleData.length === 0 || !targetOwners.length}>
+              <BellIcon className="w-4 h-4" /> Enviar a dueños ({targetOwners.length})
             </Button>
-            <Button onClick={handleDownloadDOCX} className="btn-sm btn-outline gap-1.5" disabled={!effectiveData || effectiveData.length === 0}>
-              <DocumentTextIcon className="w-4 h-4" /> DOCX
-            </Button>
-            <Button onClick={handleDownloadHTML} className="btn-sm btn-outline gap-1.5" disabled={!effectiveData || effectiveData.length === 0}>
-              <CodeBracketIcon className="w-4 h-4" /> HTML
-            </Button>
-            <Button onClick={handleDownloadExcel} className="btn-sm btn-outline gap-1.5" disabled={!effectiveData || effectiveData.length === 0}>
-              <TableCellsIcon className="w-4 h-4" /> Excel
-            </Button>
-            <Button onClick={handleDownloadPDF} className="btn-sm btn-ghost gap-1.5" disabled={!effectiveData || effectiveData.length === 0}>
-              <PrinterIcon className="w-4 h-4" /> Imprimir
-            </Button>
-            {(() => {
-              const targetOwners = selectedOwnerId
-                ? (owners || []).filter(o => o.id === selectedOwnerId)
-                : (owners || [])
-              return (
-                <Button
-                  onClick={() => setShowOwnerNotifyModal(true)}
-                  className="btn-sm btn-primary gap-1.5"
-                  disabled={!filteredData || filteredData.length === 0 || !targetOwners.length}
-                >
-                  <BellIcon className="w-4 h-4" /> Enviar a dueños ({targetOwners.length})
-                </Button>
-              )
-            })()}
           </div>
         </div>
       </Card>
 
-      {/* Owner Notification Modal */}
       {showOwnerNotifyModal && (
         <SendNotificationModal
           isOpen={showOwnerNotifyModal}
           onClose={() => setShowOwnerNotifyModal(false)}
           type="REPORT_OWNER"
-          recipients={(selectedOwnerId
-            ? (owners || []).filter(o => o.id === selectedOwnerId)
-            : (owners || [])
-          ).map(o => ({ id: o.id, name: o.name, email: o.email, phone: o.phone }))}
+          recipients={targetOwners.map((o) => ({ id: o.id, name: o.name, email: o.email, phone: o.phone }))}
           recipientType="OWNER"
           onSend={async ({ channels }) => {
             const body = buildPostBody()
-            const targetOwnerIds = selectedOwnerId
-              ? [selectedOwnerId]
-              : (owners || []).map(o => o.id)
             await sendOwnerReport.mutateAsync({
-              ownerIds: targetOwnerIds,
+              ownerIds: targetOwners.map((o) => o.id),
               reportType: 'liquidacion',
-              month,
-              year,
-              channels,
+              month, year, channels,
               honorariosPercent: body.honorariosPercent,
               gastosAMiCargo: body.gastosAMiCargo,
+              descuentosAlquiler: body.descuentosAlquiler,
               contractIds: body.contractIds,
             })
             setShowOwnerNotifyModal(false)
@@ -522,564 +386,226 @@ function LiquidacionTab({ groupId }) {
 
       {isLoading && <LoadingPage />}
 
-      {!isLoading && filteredData.length === 0 && (
-        <Card><p className="text-base-content/60 text-center py-4">No hay liquidaciones para este período</p></Card>
+      {!isLoading && visibleData.length === 0 && (
+        <Card><p className="text-base-content/60 text-center py-4">No hubo pagos ni hay deudas para {monthNames[month]} {year}</p></Card>
       )}
 
-      {effectiveData.length > 0 && (
+      {visibleData.length > 0 && (
         <>
           <Card title="Resumen">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div>
-                <p className="text-xs text-base-content/60 mb-1">Total Cobrado</p>
-                <p className="text-xl font-bold text-success">{formatCurrency(grandTotal)}</p>
+                <p className="text-xs text-base-content/60 mb-1">Total cobrado en el mes</p>
+                <p className="text-xl font-bold text-success">{formatCurrency(totals.grandTotal)}</p>
               </div>
               <div>
-                <p className="text-xs text-base-content/60 mb-1">Total Pendiente</p>
-                <p className="text-xl font-bold text-error">{formatCurrency(grandPending)}</p>
+                <p className="text-xs text-base-content/60 mb-1">Alquileres cobrados</p>
+                <p className="text-xl font-bold">{formatCurrency(totals.grandAlquilerCobrado)}</p>
+              </div>
+              <div>
+                <p className="text-xs text-base-content/60 mb-1">Total adeudado</p>
+                <p className="text-xl font-bold text-error">{formatCurrency(totals.grandAdeudado)}</p>
               </div>
               <div>
                 <p className="text-xs text-base-content/60 mb-1">Contratos</p>
                 <p className="text-sm">
-                  <span className="text-success font-bold">{paidCount + saldoCount}</span> pagados
-                  {partialCount > 0 && <>, <span className="text-warning font-bold">{partialCount}</span> parciales</>}
-                  {unpaidCount > 0 && <>, <span className="text-error font-bold">{unpaidCount}</span> pendientes</>}
+                  <span className="text-success font-bold">{totals.conCobros}</span> con cobros
+                  {totals.sinCobros > 0 && <>, <span className="text-base-content/70 font-bold">{totals.sinCobros}</span> sin cobros</>}
+                  {totals.conDeuda > 0 && <>, <span className="text-error font-bold">{totals.conDeuda}</span> con deuda</>}
                 </p>
               </div>
-              {grandSaldoAFavor > 0 && (
-                <div>
-                  <p className="text-xs text-base-content/60 mb-1">Saldo a Favor</p>
-                  <p className="text-xl font-bold text-info">{formatCurrency(grandSaldoAFavor)}</p>
-                </div>
-              )}
             </div>
           </Card>
 
           <Card title={`Detalle - ${monthNames[month]} ${year}`}>
-            {effectiveData
-              .filter((d) => !soloConPago || d.paymentStatus === 'PAGADO' || d.paymentStatus === 'SALDO A FAVOR' || d.noData || (d.cobradoOtrosPeriodos && d.cobradoOtrosPeriodos.total > 0))
-              .map((data, idx) => {
+            {visibleData.map((data) => {
               const addr = [data.propiedad.direccion, data.propiedad.piso ? `Piso ${data.propiedad.piso}` : null, data.propiedad.depto].filter(Boolean).join(', ')
               const selState = gastosAMiCargo[data.contractId] || { serviceIds: [], extras: [] }
               const disponibles = data.serviciosDisponibles || []
-
-              const ov = periodOverrides[data.contractId]
-              const selMonth = ov?.month || month
-              const selYear = ov?.year || year
-              const isOverridden = !!ov
-              const periodSelector = (
-                <div className="flex items-center gap-1 ml-auto">
-                  <span className="text-xs text-base-content/50">Mes liquidación:</span>
-                  <select className="select select-xs select-bordered" value={selMonth}
-                    onChange={(e) => setContractPeriod(data.contractId, e.target.value, selYear)}>
-                    {monthNames.slice(1).map((m, i) => (<option key={i + 1} value={i + 1}>{m}</option>))}
-                  </select>
-                  <select className="select select-xs select-bordered" value={selYear}
-                    onChange={(e) => setContractPeriod(data.contractId, selMonth, e.target.value)}>
-                    {overrideYearOptions.map((y) => (<option key={y} value={y}>{y}</option>))}
-                  </select>
-                  {isOverridden && (
-                    <button className="btn btn-xs btn-ghost" title="Volver al mes global"
-                      onClick={() => setContractPeriod(data.contractId, month, year)}>✕</button>
-                  )}
-                </div>
-              )
-
-              const statusBadge = {
-                'SALDO A FAVOR': { cls: 'badge-info',   label: 'SALDO A FAVOR' },
-                'PAGO PARCIAL': { cls: 'badge-warning',  label: 'PAGO PARCIAL' },
-                'NO COBRADO':   { cls: 'badge-error',   label: 'SIN ABONAR' },
-                'SOLO DEUDAS ANTERIORES': { cls: 'badge-info', label: 'COBRÓ DEUDAS ANT.' },
-              }[data.paymentStatus]
-
-              // Reconciliación de display (armada en el backend, ver
-              // reportDataService.js#buildDeudasUnificadas): un solo bloque por mes,
-              // nunca "Deuda abierta" y "Pago parcial" del mismo mes por separado.
-              const unificadas = data.deudasUnificadas || []
-              const pendientesUni = unificadas.filter(d => d.estado === 'PENDIENTE')
-              const saldadasUni = unificadas.filter(d => d.estado === 'SALDADA')
-
-              // Un mes dentro de un recuadro (Deudas Acumuladas / Deudas Pagadas): el
-              // total que tenía que pagar, y un aviso de cierre en rojo ("Falta pagar")
-              // solo si todavía debe algo — nunca azul, eso es solo para saldo a favor.
-              const renderMonthBlock = (d, isLast) => {
-                const debe = d.pendiente > 0.009
-                const estado = debe ? 'SIN ABONAR' : 'SALDADA'
-                const toneCls = debe ? 'text-error' : ''
-                const totalDisplay = (d.pagadoTotal > 0 && debe)
-                  ? `${formatCurrency(d.pagadoTotal)} / ${formatCurrency(d.totalAPagar)}`
-                  : formatCurrency(d.totalAPagar)
-                return (
-                  <div key={d.periodLabel} className={!isLast ? 'pb-2 mb-2 border-b border-base-300/60' : ''}>
-                    <div className="flex justify-between items-start mb-1">
-                      <p className="text-xs font-semibold">{d.periodLabel}</p>
-                      <div className="text-right">
-                        <p className={`text-[11px] font-bold ${toneCls}`}>{estado}</p>
-                        <p className={`text-xs font-bold ${toneCls}`}>{totalDisplay}</p>
-                      </div>
-                    </div>
-                    <table className="table table-xs">
-                      <tbody>
-                        {d.conceptos ? d.conceptos.map((c, ci) => (
-                          <tr key={ci}>
-                            <td className="pl-2">{c.tipo === 'PUNITORIOS' ? `Punitorios pagados${d.dias > 0 ? ` (${d.dias} días)` : ''}` : c.label}</td>
-                            <td className="text-right">{formatCurrency(c.monto)}</td>
-                          </tr>
-                        )) : (
-                          <>
-                            {d.alquilerPendiente > 0 && (
-                              <tr>
-                                <td className="pl-2">Alquiler pendiente</td>
-                                <td className="text-right">{formatCurrency(d.alquilerPendiente)}</td>
-                              </tr>
-                            )}
-                            {d.serviciosPendientes > 0 && (
-                              <tr>
-                                <td className="pl-2">Servicios pendientes</td>
-                                <td className="text-right">{formatCurrency(d.serviciosPendientes)}</td>
-                              </tr>
-                            )}
-                            {d.punitoriosPagados > 0 && (
-                              <tr>
-                                <td className="pl-2">Punitorios pagados</td>
-                                <td className="text-right">{formatCurrency(d.punitoriosPagados)}</td>
-                              </tr>
-                            )}
-                            {d.punitoriosPendientes > 0 && (
-                              <tr>
-                                <td className="pl-2">Punitorios que faltan pagar</td>
-                                <td className="text-right">{formatCurrency(d.punitoriosPendientes)}</td>
-                              </tr>
-                            )}
-                            {d.pagadoEstePeriodo > 0 && (
-                              <tr>
-                                <td className="pl-2">Pagado</td>
-                                <td className="text-right">{formatCurrency(d.pagadoEstePeriodo)}</td>
-                              </tr>
-                            )}
-                          </>
-                        )}
-                        {debe && (
-                          <tr className="font-semibold border-t border-base-300 text-error">
-                            <td className="pl-2">Falta pagar</td>
-                            <td className="text-right">{formatCurrency(d.pendiente)}</td>
-                          </tr>
-                        )}
-                        {!debe && d.sobrepago > 0 && (
-                          <tr className="font-semibold border-t border-base-300 text-info">
-                            <td className="pl-2">Saldo a favor</td>
-                            <td className="text-right">{formatCurrency(d.sobrepago)}</td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )
-              }
-
-              // Entrada sintética: solo cobró deudas anteriores en el período, sin liquidación propia del mes
-              if (data.paymentStatus === 'SOLO DEUDAS ANTERIORES') {
-                return (
-                  <div key={data.contractId || idx} className={idx > 0 ? 'mt-4 pt-4 border-t border-base-300' : ''}>
-                    <div className="flex items-center gap-2 mb-2 flex-wrap pb-2 border-b border-base-300">
-                      <h3 className="font-semibold text-sm">{addr} - {data.inquilino.nombre}</h3>
-                      {statusBadge && <span className={`badge badge-sm text-white font-bold ${statusBadge.cls}`}>{statusBadge.label}</span>}
-                      {periodSelector}
-                    </div>
-                    <p className="text-xs text-base-content/60 mb-2 mt-2">Sin liquidación propia de {data.periodo.label}; durante el período se cobraron deudas de meses anteriores.</p>
-                    {saldadasUni.length > 0 && (
-                      <>
-                        <h4 className="font-semibold text-sm mb-2">Deudas Pagadas</h4>
-                        {saldadasUni.map((d) => (
-                          <div key={d.periodLabel} className="mb-3 border border-base-300 rounded-lg p-3">
-                            {renderMonthBlock(d, true)}
-                          </div>
-                        ))}
-                      </>
-                    )}
-                  </div>
-                )
-              }
-
-              if (data.noData) {
-                return (
-                  <div key={data.contractId || idx} className={idx > 0 ? 'mt-4 pt-4 border-t border-base-300' : ''}>
-                    <div className="flex items-center gap-2 mb-2 flex-wrap">
-                      <h3 className="font-semibold text-sm">{addr} - {data.inquilino.nombre}</h3>
-                      <span className="badge badge-sm badge-warning">SIN DATOS</span>
-                      {periodSelector}
-                    </div>
-                    <div className="text-sm text-base-content/60 bg-warning/10 rounded p-2">
-                      Sin liquidación generada para <strong>{data.periodo.label}</strong>. Elegí otro mes para este contrato.
-                    </div>
-                  </div>
-                )
-              }
-
               return (
-                <div key={data.contractId || idx} className={idx > 0 ? 'mt-4 pt-4 border-t border-base-300' : ''}>
-                  <div className="flex items-center gap-2 mb-2 flex-wrap pb-2 border-b border-base-300">
-                    <h3 className="font-semibold text-sm">{addr} - {data.inquilino.nombre}</h3>
-                    {statusBadge && <span className={`badge badge-sm text-white font-bold ${statusBadge.cls}`}>{statusBadge.label}</span>}
-                    {isOverridden && <span className="badge badge-sm badge-info" title="Período distinto al global">{data.periodo.label}</span>}
-                    {periodSelector}
-                  </div>
-
-                  {/* Liquidación Actual */}
-                  <div className="mb-3 mt-2 border border-base-300 rounded-lg p-3">
-                    <h4 className="font-semibold text-sm mb-2">Liquidación Actual</h4>
-                    <div className="overflow-x-auto">
-                      <table className="table table-xs">
-                        <tbody>
-                          {data.conceptos.map((c, ci) => {
-                            const label = c.concepto.includes('Punitorios (0') ? 'Punitorios' : c.concepto
-                            if (c.concepto.includes('Punitorios') && c.importe === 0) return null
-                            return (
-                              <tr key={ci}>
-                                <td className="pl-2">{label}</td>
-                                <td className="text-right">{formatCurrency(c.importe)}</td>
-                              </tr>
-                            )
-                          })}
-                          {data.pendingAmount > 0.009 ? (
-                            <tr className="font-semibold border-t border-base-300 text-error">
-                              <td className="pl-2">Falta pagar (a día de hoy)</td>
-                              <td className="text-right">{formatCurrency(data.pendingAmount)}</td>
-                            </tr>
-                          ) : data.saldoAFavor > 0 ? (
-                            <tr className="font-semibold border-t border-base-300 text-info">
-                              <td className="pl-2">Saldo a favor</td>
-                              <td className="text-right">{formatCurrency(data.saldoAFavor)}</td>
-                            </tr>
-                          ) : null}
-                        </tbody>
-                      </table>
+                <div key={data.contractId} className={`mb-4 p-4 rounded-lg border ${data.totalAdeudado > 0 ? 'border-error/30' : 'border-base-300'} bg-base-100`}>
+                  <div className="flex justify-between items-start gap-2">
+                    <div>
+                      <p className="font-semibold">{addr}</p>
+                      <p className="text-xs text-base-content/60">{data.inquilino.nombre}</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="font-bold">{formatCurrency(data.totalCobrado)}</p>
+                      {data.totalAdeudado > 0 && <p className="text-xs text-error">Debe {formatCurrency(data.totalAdeudado)}</p>}
                     </div>
                   </div>
 
-                  {/* Deudas Acumuladas */}
-                  {pendientesUni.length > 0 && (
-                    <div className="mb-3 border border-base-300 rounded-lg p-3">
-                      <h4 className="font-semibold text-sm mb-2">Deudas Acumuladas</h4>
-                      {pendientesUni.map((d, di) => renderMonthBlock(d, di === pendientesUni.length - 1))}
-                      <div className="flex justify-between items-center pt-2 mt-1 border-t border-base-300 font-bold text-sm">
-                        <span>Total Deuda</span>
-                        <span>{formatCurrency(data.totalDeuda)}</span>
+                  {data.porMes.length > 0 ? (
+                    <div className="mt-3">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-base-content/60">Pagos de {data.periodo.label}</p>
+                      <div className="mt-1 mb-2">
+                        {data.pagos.map((p, i) => (
+                          <Linea key={i} indent={8} className="text-base-content/70" label={`${formatDate(p.fecha)} · ${metodoLabel(p.metodo)}`} value={p.monto} />
+                        ))}
                       </div>
-                    </div>
-                  )}
-
-                  {/* Deudas Pagadas: un rectángulo por mes (separadas), mismo patrón que
-                      Deudas Acumuladas — estado + total arriba a la derecha */}
-                  {saldadasUni.length > 0 && (
-                    <>
-                      <h4 className="font-semibold text-sm mb-2">Deudas Pagadas</h4>
-                      {saldadasUni.map((d) => (
-                        <div key={d.periodLabel} className="mb-3 border border-base-300 rounded-lg p-3">
-                          {renderMonthBlock(d, true)}
+                      {data.porMes.map((m) => (
+                        <div key={`${m.periodYear}-${m.periodMonth}`} className="mb-2">
+                          <p className="text-xs font-semibold pl-2">{m.periodLabel}:</p>
+                          {m.renglones.map((l, i) => (
+                            <Linea key={i} indent={20} label={l.concepto} value={l.importe} className={l.tipo === 'SALDO_A_FAVOR' ? 'text-info' : ''} />
+                          ))}
                         </div>
                       ))}
-                    </>
+                      <div className="border-t border-base-300 pt-1 mt-1">
+                        <Linea label="Total cobrado en el mes" value={data.totalCobrado} className="font-bold text-sm" indent={8} />
+                        {data.saldoAFavorGenerado > 0 && (
+                          <p className="text-[11px] italic text-info pl-2">Saldo a favor {formatCurrency(data.saldoAFavorGenerado)}</p>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-xs italic text-base-content/60">Sin cobros en {data.periodo.label}</p>
                   )}
 
-                  {/* Total combinado sin abonar: deudas anteriores + mes actual impago */}
-                  {data.totalDeuda > 0 && data.pendingAmount > 0 && (
-                    <div className="mt-2 p-2 bg-error/10 rounded-lg flex justify-between items-center">
-                      <span className="text-sm font-bold text-error">TOTAL SIN ABONAR (deudas + mes actual)</span>
-                      <span className="text-sm font-bold text-error">{formatCurrency(data.totalSinAbonar)}</span>
+                  {data.deudas.length > 0 && (
+                    <div className="mt-3 p-2 rounded bg-error/5">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-error">Deudas</p>
+                      {data.deudas.map((d) => (
+                        <div key={`${d.periodYear}-${d.periodMonth}`} className="mt-1">
+                          <p className="text-xs font-semibold pl-2">{d.periodLabel}:</p>
+                          {d.renglones.map((l, i) => (
+                            <Linea key={i} indent={20} label={l.concepto} value={l.importe} className={l.tipo === 'SALDO_A_FAVOR' ? 'text-info' : ''} />
+                          ))}
+                          <Linea indent={20} label="Debe" value={d.debe} className="font-semibold text-error" />
+                        </div>
+                      ))}
+                      <div className="border-t border-error/20 pt-1 mt-1">
+                        <Linea label="Total adeudado" value={data.totalAdeudado} className="font-bold text-sm text-error" indent={8} />
+                      </div>
                     </div>
                   )}
 
-                  {/* Payment breakdown */}
-                  {(data.amountPaid > 0) && (
-                    <div className="mt-2 p-2 bg-base-200/50 rounded-lg text-xs space-y-1">
-                      <div className="flex justify-between">
-                        <span className="text-base-content/60">Pagado</span>
-                        <span className="font-bold">{formatCurrency(data.amountPaid)}</span>
-                      </div>
-                      {data.pendingAmount > 0 && (
-                        <div className="flex justify-between">
-                          <span className="text-base-content/60">Pendiente</span>
-                          <span className="font-bold text-error">{formatCurrency(data.pendingAmount)}</span>
-                        </div>
-                      )}
-                      <div className="border-t border-base-300 pt-1 mt-1 space-y-0.5">
-                        {(data.prevCredit || 0) > 0 && (
-                          <div className="flex justify-between text-info">
-                            <span>→ Saldo a favor anterior</span>
-                            <span>{formatCurrency(data.prevCredit)}</span>
-                          </div>
-                        )}
-                        {data.paidServicios > 0 && (
-                          <div className="flex justify-between text-base-content/70">
-                            <span>→ Servicios pagados</span>
-                            <span>{formatCurrency(data.paidServicios)}</span>
-                          </div>
-                        )}
-                        {data.paidPunitorios > 0 && (
-                          <div className="flex justify-between text-base-content/70">
-                            <span>→ Punitorios pagados</span>
-                            <span>{formatCurrency(data.paidPunitorios)}</span>
-                          </div>
-                        )}
-                        {(data.paidAlquiler || 0) > 0 && (
-                          <div className="flex justify-between text-base-content/70">
-                            <span>→ Alquiler pagado</span>
-                            <span>{formatCurrency(data.paidAlquiler)}</span>
-                          </div>
-                        )}
-                      </div>
-                      {data.saldoAFavor > 0 && (
-                        <div className="flex justify-between text-info font-bold border-t border-base-300 pt-1 mt-1">
-                          <span>Saldo a favor</span>
-                          <span>{formatCurrency(data.saldoAFavor)}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Descuento de alquiler para honorarios */}
-                  {honorariosPercent && (
+                  {!data.sinCobros && honorariosPercent && (
                     <div className="mt-2 flex items-center gap-2">
                       <label className="text-xs text-base-content/70 whitespace-nowrap">Descuento alquiler (honorarios):</label>
-                      <input
-                        type="number"
-                        className="input input-bordered input-xs w-36"
-                        placeholder="0"
-                        min="0"
-                        step="0.01"
+                      <input type="number" className="input input-bordered input-xs w-36" placeholder="0" min="0" step="0.01"
                         value={descuentosAlquiler[data.contractId] || ''}
-                        onChange={e => {
-                          const val = e.target.value
-                          setDescuentosAlquiler(prev => ({ ...prev, [data.contractId]: val }))
-                        }}
-                      />
+                        onChange={(e) => { const val = e.target.value; setDescuentosAlquiler((prev) => ({ ...prev, [data.contractId]: val })) }} />
                     </div>
                   )}
 
-                  {/* Gastos a mi cargo — always shown so extras can be added even without services */}
-                  {(
+                  {!data.sinCobros && (
                     <div className="mt-3 p-3 bg-base-200/60 rounded-lg border border-base-300">
                       <p className="text-xs font-semibold text-base-content/70 mb-2 uppercase tracking-wide">Gastos a mi cargo</p>
-
-                      {/* Service checkboxes */}
                       {disponibles.length > 0 && (
                         <div className="space-y-1 mb-2">
-                          {disponibles.map(svc => (
+                          {disponibles.map((svc) => (
                             <label key={svc.id} className="flex items-center gap-2 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                className="checkbox checkbox-xs checkbox-primary"
-                                checked={selState.serviceIds.includes(svc.id)}
-                                onChange={() => toggleService(data.contractId, svc.id)}
-                              />
+                              <input type="checkbox" className="checkbox checkbox-xs checkbox-primary"
+                                checked={selState.serviceIds.includes(svc.id)} onChange={() => toggleService(data.contractId, svc.id)} />
                               <span className="text-xs">{svc.concepto}</span>
                               <span className="text-xs text-base-content/50 ml-auto">{formatCurrency(svc.importe)}</span>
                             </label>
                           ))}
                         </div>
                       )}
-
-                      {/* Extra rows */}
-                      {selState.extras.map(ex => (
+                      {selState.extras.map((ex) => (
                         <div key={ex.id} className="flex items-center gap-2 mt-1">
-                          <input
-                            type="text"
-                            className="input input-bordered input-xs flex-1"
-                            placeholder="Descripción"
-                            value={ex.concepto}
-                            onChange={e => updateExtra(data.contractId, ex.id, 'concepto', e.target.value)}
-                          />
-                          <input
-                            type="number"
-                            className="input input-bordered input-xs w-28"
-                            placeholder="Importe"
-                            value={ex.importe}
-                            onChange={e => updateExtra(data.contractId, ex.id, 'importe', e.target.value)}
-                            min="0" step="0.01"
-                          />
-                          <button
-                            className="btn btn-xs btn-ghost text-error"
-                            onClick={() => removeExtra(data.contractId, ex.id)}
-                          >✕</button>
+                          <input type="text" className="input input-bordered input-xs flex-1" placeholder="Descripción" value={ex.concepto}
+                            onChange={(e) => updateExtra(data.contractId, ex.id, 'concepto', e.target.value)} />
+                          <input type="number" className="input input-bordered input-xs w-28" placeholder="Importe" value={ex.importe}
+                            onChange={(e) => updateExtra(data.contractId, ex.id, 'importe', e.target.value)} min="0" step="0.01" />
+                          <button className="btn btn-xs btn-ghost text-error" onClick={() => removeExtra(data.contractId, ex.id)}>✕</button>
                         </div>
                       ))}
-
-                      <button
-                        className="btn btn-xs btn-ghost mt-2 text-primary"
-                        onClick={() => addExtra(data.contractId)}
-                      >
-                        + Agregar extra
-                      </button>
+                      <button className="btn btn-xs btn-ghost mt-2 text-primary" onClick={() => addExtra(data.contractId)}>+ Agregar extra</button>
                     </div>
                   )}
 
-                  {/* Honorarios per contract (preview) */}
-                  {data.honorarios && (() => {
-                    const hon = data.honorarios
-                    const gastos = hon.gastosAMiCargo || []
-                    return (
-                      <div className="mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
-                        <p className="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-2">Honorarios</p>
-                        <div className="space-y-1">
-                          {hon.porcentaje > 0 && (
-                            <div className="flex justify-between text-xs">
-                              <span>Honorarios alquiler ({hon.porcentaje}%)</span>
-                              <span className="font-medium">{formatCurrency(hon.montoAlquiler)}</span>
-                            </div>
-                          )}
-                          {gastos.map((g, gi) => (
-                            <div key={gi} className="flex justify-between text-xs">
-                              <span className="text-base-content/70">{g.concepto}</span>
-                              <span className="font-medium">{formatCurrency(g.importe)}</span>
-                            </div>
-                          ))}
-                        </div>
-                        <div className="flex justify-between font-bold text-sm mt-1">
-                          <span>Total honorarios</span>
-                          <span>{formatCurrency(hon.monto)}</span>
-                        </div>
-                      </div>
-                    )
-                  })()}
+                  {data.honorarios && (
+                    <div className="mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
+                      <p className="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-2">Honorarios</p>
+                      {data.honorarios.porcentaje > 0 && (
+                        <Linea label={`Honorarios ${data.honorarios.porcentaje}% sobre ${formatCurrency(data.honorarios.baseHonorarios)}`} value={data.honorarios.montoAlquiler} />
+                      )}
+                      {(data.honorarios.gastosAMiCargo || []).map((g, gi) => (<Linea key={gi} label={g.concepto} value={g.importe} className="text-base-content/70" />))}
+                      <Linea label="Total honorarios" value={data.honorarios.monto} className="font-bold text-sm" />
+                    </div>
+                  )}
                 </div>
               )
             })}
 
-            {/* Totals Summary */}
             <div className="mt-6 space-y-4">
-              {/* Grand Total a Pagar */}
               <div>
                 <div className="bg-base-300 px-4 py-3 border-t-2 border-base-content flex justify-between items-center rounded-t-lg">
-                  <span className="font-bold text-lg uppercase">Total a Pagar</span>
-                  <span className="font-bold text-xl">{formatCurrency(grandTotal)}</span>
+                  <span className="font-bold text-lg uppercase">Total cobrado en el mes</span>
+                  <span className="font-bold text-xl">{formatCurrency(totals.grandTotal)}</span>
                 </div>
-                <div className="bg-base-200 px-4 py-2 text-xs italic text-base-content/70 rounded-b-lg border-x border-b border-base-300">
-                  Son: {numeroATexto(grandTotal)}
-                </div>
+                <div className="bg-base-200 px-4 py-2 text-xs italic text-base-content/70 rounded-b-lg border-x border-b border-base-300">Son: {numeroATexto(totals.grandTotal)}</div>
               </div>
-
-              {/* Grand Total Alquileres — alquiler PURO cobrado, sin punitorios (esos son
-                  la base de Honorarios, no "alquiler" — confirmado 2026-07-15) */}
               <div>
                 <div className="bg-base-300 px-4 py-3 border-t-2 border-base-content flex justify-between items-center rounded-t-lg">
-                  <span className="font-bold text-lg uppercase">Total Alquileres Cobrados</span>
-                  <span className="font-bold text-xl">{formatCurrency(grandAlquilerCobrado)}</span>
+                  <span className="font-bold text-lg uppercase">Total alquileres cobrados</span>
+                  <span className="font-bold text-xl">{formatCurrency(totals.grandAlquilerCobrado)}</span>
                 </div>
-                <div className="bg-base-200 px-4 py-2 text-xs italic text-base-content/70 border-x border-b border-base-300">
-                  Son: {numeroATexto(grandAlquilerCobrado)}
+                <div className="bg-base-200 px-4 py-2 text-xs italic text-base-content/70 border-x border-b border-base-300">Son: {numeroATexto(totals.grandAlquilerCobrado)}</div>
+                <div className="bg-base-200/50 px-4 py-2 text-xs space-y-0.5 border-x border-b border-base-300 rounded-b-lg">
+                  {totals.grandServiciosCobrado > 0 && <Linea label="Servicios cobrados" value={totals.grandServiciosCobrado} className="text-base-content/70" />}
+                  {totals.grandIvaCobrado > 0 && <Linea label="IVA cobrado" value={totals.grandIvaCobrado} className="text-base-content/70" />}
+                  {totals.grandPunitoriosCobrado > 0 && <Linea label="Punitorios cobrados" value={totals.grandPunitoriosCobrado} className="text-base-content/70" />}
+                  {totals.grandSaldoAFavorGenerado > 0 && <Linea label="Saldo a favor generado" value={totals.grandSaldoAFavorGenerado} className="text-info" />}
+                  {totals.grandAdeudado > 0 && <Linea label={`Total adeudado (${totals.conDeuda} contrato/s)`} value={totals.grandAdeudado} className="text-error font-semibold" />}
                 </div>
-                {/* Informativo: no forma parte del total de arriba */}
-                <div className="bg-base-200/50 px-4 py-2 text-xs space-y-0.5 border-x border-b border-base-300">
-                  {grandServiciosCobrado > 0 && (
-                    <div className="flex justify-between text-base-content/70"><span>Servicios cobrados</span><span>{formatCurrency(grandServiciosCobrado)}</span></div>
-                  )}
-                  {grandPunitoriosCobrado > 0 && (
-                    <div className="flex justify-between text-base-content/70"><span>Punitorios cobrados</span><span>{formatCurrency(grandPunitoriosCobrado)}</span></div>
-                  )}
-                </div>
-                {(grandSubtotalAlquileresPartial > 0 || grandSubtotalAlquileresUnpaid > 0) && (
-                  <div className="px-4 py-1 text-xs text-error rounded-b border-x border-b border-base-300">
-                    {grandSubtotalAlquileresPartial > 0 && <span>Parcial ({partialCount}): {formatCurrency(grandSubtotalAlquileresPartial)} </span>}
-                    {grandSubtotalAlquileresUnpaid > 0 && <span>Pendiente ({unpaidCount}): {formatCurrency(grandSubtotalAlquileresUnpaid)}</span>}
-                  </div>
-                )}
               </div>
             </div>
 
-            {/* Honorarios summary (all contracts) */}
-            {effectiveData.some(d => d.honorarios) && (() => {
-              const totalHon = effectiveData.reduce((s, d) => s + (d.honorariosCobrado || 0), 0)
-              const allGastos = effectiveData.filter(d => d.paymentStatus !== 'NO COBRADO').flatMap(d => d.honorarios?.gastosAMiCargo || [])
-              const gastosGrouped = []
-              for (const g of allGastos) {
-                const ex = gastosGrouped.find(x => x.concepto === g.concepto)
-                if (ex) { ex.importe += g.importe }
-                else gastosGrouped.push({ ...g })
+            {visibleData.some((d) => d.honorarios) && (() => {
+              const gastos = []
+              for (const d of visibleData) for (const g of (d.honorarios?.gastosAMiCargo || [])) {
+                const ex = gastos.find((x) => x.concepto === g.concepto)
+                if (ex) ex.importe += g.importe; else gastos.push({ ...g })
               }
-              const honPct = effectiveData.find(d => d.honorarios)?.honorarios?.porcentaje
-              const totalAlquiler = effectiveData.reduce((s, d) => s + (d.honorarios?.montoAlquiler || 0), 0)
+              const honPct = visibleData.find((d) => d.honorarios)?.honorarios?.porcentaje
+              const totalAlquiler = visibleData.reduce((s, d) => s + (d.honorarios?.montoAlquiler || 0), 0)
+              const totalHon = visibleData.reduce((s, d) => s + (d.honorariosCobrado || 0), 0)
               return (
                 <div className="mt-3 p-3 bg-base-200 rounded-lg">
                   <p className="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-2">Honorarios totales</p>
-                  <div className="space-y-1 text-sm">
-                    {honPct > 0 && (
-                      <div className="flex justify-between">
-                        <span>Honorarios alquiler ({honPct}%)</span>
-                        <span>{formatCurrency(totalAlquiler)}</span>
-                      </div>
-                    )}
-                    {gastosGrouped.map((g, i) => (
-                      <div key={i} className="flex justify-between text-base-content/70">
-                        <span>{g.concepto}</span>
-                        <span>{formatCurrency(g.importe)}</span>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="flex justify-between font-bold mt-2 pt-2 border-t border-base-300">
-                    <span>TOTAL HONORARIOS</span>
-                    <span>{formatCurrency(totalHon)}</span>
-                  </div>
+                  {honPct > 0 && <Linea label={`Honorarios alquiler (${honPct}%)`} value={totalAlquiler} className="text-sm" />}
+                  {gastos.map((g, i) => (<Linea key={i} label={g.concepto} value={g.importe} className="text-base-content/70" />))}
+                  <div className="border-t border-base-300 mt-2 pt-2"><Linea label="TOTAL HONORARIOS" value={totalHon} className="font-bold text-sm" /></div>
                 </div>
               )
             })()}
           </Card>
 
-          {/* Datos bancarios empresa */}
-          {effectiveData[0]?.empresa?.banco?.cbu && (
+          {empresa?.banco?.cbu && (
             <Card title="Datos para Transferencia de Honorarios">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-sm">
-                {effectiveData[0].empresa.banco.nombre && <div><span className="text-base-content/60">Banco:</span> {effectiveData[0].empresa.banco.nombre}</div>}
-                {effectiveData[0].empresa.banco.titular && <div><span className="text-base-content/60">Titular:</span> {effectiveData[0].empresa.banco.titular}</div>}
-                {effectiveData[0].empresa.banco.cuit && <div><span className="text-base-content/60">CUIT:</span> {effectiveData[0].empresa.banco.cuit}</div>}
-                {effectiveData[0].empresa.banco.tipoCuenta && <div><span className="text-base-content/60">Tipo:</span> {effectiveData[0].empresa.banco.tipoCuenta}</div>}
-                {effectiveData[0].empresa.banco.numeroCuenta && <div><span className="text-base-content/60">N° Cuenta:</span> {effectiveData[0].empresa.banco.numeroCuenta}</div>}
-                {effectiveData[0].empresa.banco.cbu && <div><span className="text-base-content/60">CBU:</span> {effectiveData[0].empresa.banco.cbu}</div>}
-                {effectiveData[0].empresa.banco.alias && <div><span className="text-base-content/60">Alias:</span> {effectiveData[0].empresa.banco.alias}</div>}
+                {empresa.banco.nombre && <div><span className="text-base-content/60">Banco:</span> {empresa.banco.nombre}</div>}
+                {empresa.banco.titular && <div><span className="text-base-content/60">Titular:</span> {empresa.banco.titular}</div>}
+                {empresa.banco.cuit && <div><span className="text-base-content/60">CUIT:</span> {empresa.banco.cuit}</div>}
+                {empresa.banco.tipoCuenta && <div><span className="text-base-content/60">Tipo:</span> {empresa.banco.tipoCuenta}</div>}
+                {empresa.banco.numeroCuenta && <div><span className="text-base-content/60">N° Cuenta:</span> {empresa.banco.numeroCuenta}</div>}
+                {empresa.banco.cbu && <div><span className="text-base-content/60">CBU:</span> {empresa.banco.cbu}</div>}
+                {empresa.banco.alias && <div><span className="text-base-content/60">Alias:</span> {empresa.banco.alias}</div>}
               </div>
             </Card>
           )}
 
-          {/* Payments */}
-          {allTransactions.length > 0 && (
+          {allPagos.length > 0 && (
             <Card title="Pagos Registrados">
               <div className="overflow-x-auto">
                 <table className="table table-xs">
-                  <thead>
-                    <tr>
-                      <th>Fecha</th>
-                      <th>Inquilino</th>
-                      <th>Medio</th>
-                      <th className="text-right">Monto</th>
-                    </tr>
-                  </thead>
+                  <thead><tr><th>Fecha</th><th>Inquilino</th><th>Medio</th><th className="text-right">Monto</th></tr></thead>
                   <tbody>
-                    {allTransactions.map((t, i) => (
+                    {allPagos.map((p, i) => (
                       <tr key={i}>
-                        <td>{formatDate(t.fecha)}</td>
-                        <td>{t.inquilino}</td>
-                        <td>{t.metodo === 'TRANSFERENCIA' ? 'Transf.' : 'Efectivo'}</td>
-                        <td className="text-right">{formatCurrency(t.monto)}</td>
+                        <td>{formatDate(p.fecha)}</td>
+                        <td>{p.inquilino}</td>
+                        <td>{p.metodo === 'TRANSFERENCIA' ? 'Transf.' : 'Efectivo'}</td>
+                        <td className="text-right">{formatCurrency(p.monto)}</td>
                       </tr>
                     ))}
                   </tbody>
                   <tfoot>
-                    <tr className="font-semibold">
-                      <td colSpan="3">Total Pagado</td>
-                      <td className="text-right">{formatCurrency(grandTotal)}</td>
-                    </tr>
-                    {grandPending > 0 && (
-                      <tr className="font-semibold">
-                        <td colSpan="3">Saldo Pendiente</td>
-                        <td className="text-right">{formatCurrency(grandPending)}</td>
-                      </tr>
-                    )}
-                    {grandSaldoAFavor > 0 && (
-                      <tr className="font-semibold text-info">
-                        <td colSpan="3">Saldo a Favor</td>
-                        <td className="text-right">{formatCurrency(grandSaldoAFavor)}</td>
-                      </tr>
-                    )}
+                    <tr className="font-semibold"><td colSpan="3">Total pagado</td><td className="text-right">{formatCurrency(totals.grandTotal)}</td></tr>
                   </tfoot>
                 </table>
               </div>

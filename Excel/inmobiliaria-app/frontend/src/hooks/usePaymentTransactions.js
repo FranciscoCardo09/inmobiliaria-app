@@ -78,6 +78,8 @@ export const usePaymentTransactions = (groupId, filters = {}) => {
   return {
     transactions: transactionsQuery.data?.transactions || [],
     total: transactionsQuery.data?.total || 0,
+    // Total cobrado de TODO el filtro, calculado en el servidor (no sólo de las filas cargadas).
+    totalAmount: transactionsQuery.data?.totalAmount ?? null,
     isLoading: transactionsQuery.isLoading,
     registerPayment: createMutation.mutateAsync,
     deleteTransaction: deleteMutation.mutate,
