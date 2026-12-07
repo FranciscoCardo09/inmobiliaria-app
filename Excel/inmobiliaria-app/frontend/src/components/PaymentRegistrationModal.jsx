@@ -12,6 +12,7 @@ import toast from 'react-hot-toast'
 import Modal from './ui/Modal'
 import Button from './ui/Button'
 import DateInput, { getLocalToday } from './ui/DateInput'
+import PaymentDateNotice from './ui/PaymentDateNotice'
 import BulkDebtPaymentModal from './BulkDebtPaymentModal'
 import { selectBulkForRecord, bulkItemKey } from '../utils/bulkDebtAllocation'
 import {
@@ -97,7 +98,7 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
   const canUseForm = !isBlocked && !selfPending
 
   // Get punitory preview when date changes
-  const { data: punitoryPreview } = usePunitoryPreview(
+  const { data: punitoryPreview, error: punitoryPreviewError } = usePunitoryPreview(
     groupId,
     record?.id,
     paymentDate
@@ -538,6 +539,7 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
               onChange={setPaymentDate}
               className="input-sm"
             />
+            <PaymentDateNotice paymentDate={paymentDate} error={punitoryPreviewError} />
           </div>
 
           {/* Amount */}
@@ -669,7 +671,7 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
               size="sm"
               loading={isRegistering}
               onClick={handleSubmit}
-              disabled={!amount || parseFloat(amount) <= 0}
+              disabled={!amount || parseFloat(amount) <= 0 || !!punitoryPreviewError}
             >
               <CurrencyDollarIcon className="w-4 h-4" />
               Registrar Pago

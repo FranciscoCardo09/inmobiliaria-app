@@ -11,6 +11,7 @@ import {
   CheckCircleIcon,
 } from '@heroicons/react/24/outline'
 import DateInput, { getLocalToday } from './ui/DateInput'
+import PaymentDateNotice from './ui/PaymentDateNotice'
 import { useBulkDebtPreview } from '../hooks/useDebts'
 import api from '../services/api'
 import { allocateBulkPayment, summarizeAllocation, effectiveTotal as effTotal, splitBulkSelection, bulkItemKey } from '../utils/bulkDebtAllocation'
@@ -323,6 +324,8 @@ export default function BulkDebtPaymentModal({ debts, groupId, currentRecord = n
               <span className="label-text text-sm font-medium">Fecha de pago</span>
             </label>
             <DateInput className="input-sm" value={paymentDate} onChange={setPaymentDate} />
+            {/* El error ya se muestra arriba como alerta; acá solo el aviso de fecha futura. */}
+            <PaymentDateNotice paymentDate={paymentDate} />
           </div>
 
           <div className="form-control">
@@ -471,7 +474,7 @@ export default function BulkDebtPaymentModal({ debts, groupId, currentRecord = n
           size="sm"
           loading={isPaying || isDownloadingReceipt}
           onClick={handleSubmit}
-          disabled={!parsedAmount || parsedAmount <= 0 || isPreviewLoading}
+          disabled={!parsedAmount || parsedAmount <= 0 || isPreviewLoading || !!previewError}
         >
           <CurrencyDollarIcon className="w-4 h-4" />
           Registrar pago

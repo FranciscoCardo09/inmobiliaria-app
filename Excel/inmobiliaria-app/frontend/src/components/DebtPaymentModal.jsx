@@ -15,6 +15,7 @@ import {
   PhoneIcon,
 } from '@heroicons/react/24/outline'
 import DateInput, { getLocalToday } from './ui/DateInput'
+import PaymentDateNotice from './ui/PaymentDateNotice'
 import { useDebtPunitoryPreview, useDebts, useDebt, useCanPayCurrentMonth } from '../hooks/useDebts'
 import { useNotifications } from '../hooks/useNotifications'
 import api from '../services/api'
@@ -73,7 +74,7 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
   const blocker = orderCheck?.blockingPeriod
 
   // Recalculate punitorios when date changes
-  const { data: preview } = useDebtPunitoryPreview(groupId, debt?.id, paymentDate)
+  const { data: preview, error: previewError } = useDebtPunitoryPreview(groupId, debt?.id, paymentDate)
   const { cancelPayment, isCancelingPayment, payDebtsBulk, isPayingBulk } = useDebts(groupId)
 
   // "Pagar varias": qué deudas entran (prefijo contiguo; ver utils/bulkDebtAllocation).
@@ -463,6 +464,7 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
               value={paymentDate}
               onChange={setPaymentDate}
             />
+            <PaymentDateNotice paymentDate={paymentDate} error={previewError} />
           </div>
 
           <div className="form-control">
@@ -580,7 +582,7 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
             size="sm"
             loading={isPaying}
             onClick={handleSubmit}
-            disabled={!amount || amount <= 0}
+            disabled={!amount || amount <= 0 || !!previewError}
           >
             <CurrencyDollarIcon className="w-4 h-4" />
             Pagar Deuda

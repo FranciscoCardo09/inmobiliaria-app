@@ -34,9 +34,11 @@ describe('parsePaymentDate', () => {
       assert.throws(() => parsePaymentDate(v, TODAY), { code: 'PAYMENT_INPUT' }, v);
     }
   });
-  test('rechaza fechas futuras (un pago fechado en 2031 generó 1.418 días de mora) y muy viejas', () => {
-    assert.throws(() => parsePaymentDate('2026-10-21', TODAY), /futura/);
-    assert.throws(() => parsePaymentDate('2031-01-01', TODAY), /futura/);
+  test('fecha futura hasta 60 días (proyectar la mora); más allá se rechaza (un pago fechado en 2031 generó 1.418 días de mora); y muy viejas', () => {
+    assert.equal(parsePaymentDate('2026-10-21', TODAY), '2026-10-21');
+    assert.equal(parsePaymentDate('2026-12-19', TODAY), '2026-12-19'); // hoy + 60
+    assert.throws(() => parsePaymentDate('2026-12-20', TODAY), /60 días/); // hoy + 61
+    assert.throws(() => parsePaymentDate('2031-01-01', TODAY), /60 días/);
     assert.throws(() => parsePaymentDate('2019-12-31', TODAY), { code: 'PAYMENT_INPUT' });
   });
 });

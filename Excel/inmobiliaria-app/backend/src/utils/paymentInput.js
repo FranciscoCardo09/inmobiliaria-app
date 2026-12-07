@@ -8,6 +8,17 @@ const { getTodayLocalString } = require('./dateUtils');
 
 const MAX_AMOUNT = 10_000_000_000; // $10.000 millones: cualquier cosa más grande es un error de tipeo
 const MIN_DATE = '2020-01-01';
+// Fecha futura permitida hasta este tope (2026-12-07, pedido del usuario): el modal de cobro
+// tiene que poder proyectar y registrar la mora a una fecha próxima. El tope sigue frenando
+// los errores de tipeo (el pago fechado en 2031 que generó 1.418 días de mora).
+const MAX_FUTURE_DAYS = 60;
+
+/** 'YYYY-MM-DD' + n días, sin pasar por zonas horarias. */
+function addDaysISO(iso, n) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + n));
+  return dt.toISOString().slice(0, 10);
+}
 const PAYMENT_METHODS = ['EFECTIVO', 'TRANSFERENCIA'];
 
 class PaymentInputError extends Error {
@@ -49,8 +60,8 @@ function parsePaymentAmount(value) {
 }
 
 /**
- * Fecha de pago como 'YYYY-MM-DD'. Tiene que existir en el calendario, no puede ser futura
- * (día ART) ni anterior a 2020. Sin valor → hoy.
+ * Fecha de pago como 'YYYY-MM-DD'. Tiene que existir en el calendario, no puede pasar de
+ * hoy + MAX_FUTURE_DAYS (día ART) ni ser anterior a 2020. Sin valor → hoy.
  */
 function parsePaymentDate(value, today = getTodayLocalString()) {
   if (value === undefined || value === null || value === '') return today;
@@ -62,7 +73,9 @@ function parsePaymentDate(value, today = getTodayLocalString()) {
     throw new PaymentInputError('Fecha de pago inválida');
   }
   const str = `${y}-${mo}-${d}`;
-  if (str > today) throw new PaymentInputError('La fecha de pago no puede ser futura');
+  if (str > addDaysISO(today, MAX_FUTURE_DAYS)) {
+    throw new PaymentInputError(`La fecha de pago no puede ser más de ${MAX_FUTURE_DAYS} días posterior a hoy`);
+  }
   if (str < MIN_DATE) throw new PaymentInputError('Fecha de pago inválida');
   return str;
 }
@@ -82,4 +95,5 @@ module.exports = {
   parsePaymentDate,
   parsePaymentMethod,
   PAYMENT_METHODS,
+  MAX_FUTURE_DAYS,
 };
