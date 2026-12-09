@@ -76,6 +76,7 @@ const enAnio = (k) => soloAnio === null || Math.floor(k / 12) === soloAnio;
         const cobrado = r2(rows.reduce((s, r) => s + r.totalCobrado, 0));
         const ref = `${g.name} | ${etiqueta.get(c.id)} | ${month}/${year}`;
         if (!rows.length) diffs.push(`${ref}: reporte VACÍO con recibos por ${esperado}`);
+        else if (rows.length > 1) diffs.push(`${ref}: ${rows.length} filas para un mismo inquilino (debe ser una)`);
         else if (rows.some((r) => !chain.has(r.contractId))) diffs.push(`${ref}: el reporte trae contratos fuera de la cadena`);
         else if (Math.abs(cobrado - esperado) > 1) diffs.push(`${ref}: reporte ${cobrado} ≠ recibos ${esperado}`);
       }

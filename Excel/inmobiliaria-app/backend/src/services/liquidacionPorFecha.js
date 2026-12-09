@@ -395,26 +395,48 @@ const calcHonorarios = (row, { honorariosPercent, descuentoManual, gastos } = {}
  * y sucesores. Un inquilino renovado tiene pagos en el contrato viejo y en el nuevo; si el reporte
  * se pide por el contrato vigente, sin esto los pagos del viejo quedan afuera (caso Chividini nov-2026).
  */
-const expandRenewalChain = async (groupId, ids) => {
-  const all = await prisma.contract.findMany({ where: { groupId }, select: { id: true, renewedFromContractId: true } });
+/** Índice de renovaciones del grupo: antecesor, sucesores e inicio de cada contrato. */
+const renewalIndex = async (groupId) => {
+  const all = await prisma.contract.findMany({ where: { groupId }, select: { id: true, renewedFromContractId: true, startDate: true } });
   const parent = new Map(all.map((c) => [c.id, c.renewedFromContractId]));
+  const start = new Map(all.map((c) => [c.id, c.startDate]));
   const children = new Map();
   for (const c of all) {
     if (!c.renewedFromContractId) continue;
     if (!children.has(c.renewedFromContractId)) children.set(c.renewedFromContractId, []);
     children.get(c.renewedFromContractId).push(c.id);
   }
+  return { parent, children, start };
+};
+
+/** Toda la cadena (antecesores y sucesores) de los ids pedidos. */
+const chainFrom = (index, ids) => {
   const out = new Set();
   const stack = [...ids];
   while (stack.length) {
     const id = stack.pop();
-    if (!id || out.has(id) || !parent.has(id)) continue;
+    if (!id || out.has(id) || !index.parent.has(id)) continue;
     out.add(id);
-    if (parent.get(id)) stack.push(parent.get(id));
-    for (const ch of children.get(id) || []) stack.push(ch);
+    if (index.parent.get(id)) stack.push(index.parent.get(id));
+    for (const ch of index.children.get(id) || []) stack.push(ch);
   }
   return [...out];
 };
+
+/** Contrato VIGENTE de la cadena de `id`: el último renovado (el sucesor más nuevo, hasta el final). */
+const vigenteDe = (index, id) => {
+  let cur = id;
+  const seen = new Set();
+  while (!seen.has(cur)) {
+    seen.add(cur);
+    const hijos = index.children.get(cur) || [];
+    if (!hijos.length) break;
+    cur = hijos.reduce((a, b) => ((index.start.get(b) || 0) > (index.start.get(a) || 0) ? b : a));
+  }
+  return cur;
+};
+
+const expandRenewalChain = async (groupId, ids) => chainFrom(await renewalIndex(groupId), ids);
 
 const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
   const { getEmpresaData, resolveOwnerBank, groupTransaccionesByFecha } = require('./reportDataService');
@@ -425,20 +447,24 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
     try { await getOrCreateMonthlyRecords(groupId, month, year); } catch (e) { /* el reporte igual se arma */ }
   }
 
+  const index = await renewalIndex(groupId);
   if (options.contractIds?.length) {
-    options = { ...options, contractIds: await expandRenewalChain(groupId, options.contractIds) };
+    options = { ...options, contractIds: chainFrom(index, options.contractIds) };
   }
 
   const empresa = await getEmpresaData(groupId);
-  const contracts = await prisma.contract.findMany({
-    where: contractWhere(groupId, options),
-    include: {
-      tenant: true,
-      contractTenants: { include: { tenant: true }, orderBy: { isPrimary: 'desc' } },
-      property: { include: { owner: { include: { transferBeneficiary: true } }, transferBeneficiary: true } },
-      rentHistory: { orderBy: { effectiveFromMonth: 'desc' } },
-    },
-  });
+  const contractInclude = {
+    tenant: true,
+    contractTenants: { include: { tenant: true }, orderBy: { isPrimary: 'desc' } },
+    property: { include: { owner: { include: { transferBeneficiary: true } }, transferBeneficiary: true } },
+    rentHistory: { orderBy: { effectiveFromMonth: 'desc' } },
+  };
+  const contracts = await prisma.contract.findMany({ where: contractWhere(groupId, options), include: contractInclude });
+  // Un inquilino renovado es UNA fila: se cargan todos los miembros de su cadena (aunque el filtro
+  // no los traiga), para que los pagos y deudas del contrato viejo caigan en la misma fila.
+  const cargados = new Set(contracts.map((c) => c.id));
+  const faltan = [...new Set(contracts.flatMap((c) => chainFrom(index, [c.id])))].filter((id) => !cargados.has(id));
+  if (faltan.length) contracts.push(...await prisma.contract.findMany({ where: { id: { in: faltan } }, include: contractInclude }));
   const contractById = new Map(contracts.map((c) => [c.id, c]));
   const ids = contracts.map((c) => c.id);
   if (!ids.length) return [];
@@ -469,7 +495,10 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
   };
 
   const rows = new Map();
-  const rowFor = (contract) => {
+  // Una fila por inquilino (cadena de renovación): la identidad y los datos de cabecera son los
+  // del contrato vigente; los meses de los contratos anteriores se suman ahí, cada uno con su periodo.
+  const rowFor = (contrato) => {
+    const contract = contractById.get(vigenteDe(index, contrato.id)) || contrato;
     if (!rows.has(contract.id)) {
       const isProp = contract.contractType === 'PROPIETARIO';
       const tenants = contract.contractTenants?.length ? contract.contractTenants.map((ct) => ct.tenant) : (contract.tenant ? [contract.tenant] : []);
@@ -523,6 +552,7 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
     const row = rowFor(contract);
     const p = buildPagadoDelMes(record, list, contract, monthStart);
     row.porMes.push({
+      contratoId: record.contractId,
       periodMonth: record.periodMonth, periodYear: record.periodYear,
       periodLabel: `${MONTH_NAMES[record.periodMonth]} ${record.periodYear}`,
       mesContrato: record.monthNumber,
@@ -537,9 +567,9 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
       if (DISCOUNT_CATS.has(sv.conceptType?.category)) continue;
       row.serviciosDisponibles.push({ id: sv.id, concepto: `${formatServiceLabel(sv)} (${MONTH_NAMES[record.periodMonth]})`, importe: sv.amount });
     }
-    if (!rawPagosByContract.has(contract.id)) rawPagosByContract.set(contract.id, []);
+    if (!rawPagosByContract.has(row.contractId)) rawPagosByContract.set(row.contractId, []);
     for (const t of list) {
-      rawPagosByContract.get(contract.id).push({
+      rawPagosByContract.get(row.contractId).push({
         fecha: t.paymentDate, monto: t.amount, metodo: t.paymentMethod,
         inquilino: row.inquilino.nombre, propiedad: row.propiedad.direccion,
         conceptos: (t.concepts || []).map((c) => ({ tipo: c.type, descripcion: c.description, monto: c.amount })),
@@ -571,6 +601,7 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
     if (!hasOpenDebt && !slot.isPostExpiry && capKey !== null && monthKey(record.periodMonth, record.periodYear) <= capKey && !unclosedIds.has(record.id)) continue;
     const d = await buildDeudaDelMes(record, contract, await holidaysFor(record.periodYear), debtPreloaded, { isPostExpiry: !!slot.isPostExpiry });
     if (!d) continue;
+    d.contratoId = contract.id;
     const row = rowFor(contract);
     row.deudas.push(d);
     row.totalAdeudado = round2(row.totalAdeudado + d.debe);
@@ -690,5 +721,5 @@ module.exports = {
   liquidacionDisplayLines,
   getPagosDelMes, getLiquidacionPorFecha, computeGrandTotalsPorFecha,
   buildPagadoDelMes, buildDeudaDelMes, calcHonorarios, monthRange, MONTH_NAMES,
-  expandRenewalChain,
+  expandRenewalChain, vigenteDe, chainFrom,
 };

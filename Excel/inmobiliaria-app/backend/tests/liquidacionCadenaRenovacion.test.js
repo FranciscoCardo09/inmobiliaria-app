@@ -59,3 +59,17 @@ test('expandRenewalChain: varios ids se unen sin duplicar', async () => {
   const { expandRenewalChain } = load(prisma);
   assert.deepEqual((await expandRenewalChain('g1', ['D', 'C', 'A'])).sort(), ['A', 'B', 'C', 'D']);
 });
+
+test('vigenteDe: el inquilino renovado es UNA fila, identificada por el contrato vigente', async () => {
+  const { vigenteDe } = require('../src/services/liquidacionPorFecha');
+  // A (2023) → B (2024) → D (2025); C independiente.
+  const index = {
+    parent: new Map([['A', null], ['B', 'A'], ['C', null], ['D', 'B']]),
+    children: new Map([['A', ['B']], ['B', ['D']]]),
+    start: new Map([['A', new Date('2023-07-01')], ['B', new Date('2024-07-01')], ['C', new Date('2024-01-01')], ['D', new Date('2025-07-01')]]),
+  };
+  assert.equal(vigenteDe(index, 'A'), 'D');
+  assert.equal(vigenteDe(index, 'B'), 'D');
+  assert.equal(vigenteDe(index, 'D'), 'D');
+  assert.equal(vigenteDe(index, 'C'), 'C');
+});
