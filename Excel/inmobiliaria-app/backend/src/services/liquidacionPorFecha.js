@@ -390,11 +390,44 @@ const calcHonorarios = (row, { honorariosPercent, descuentoManual, gastos } = {}
  * @param {object} options { contractIds, propertyIds, ownerId, honorariosPercent, gastosAMiCargo,
  *                           descuentosAlquiler, soloConPago }
  */
+/**
+ * Cadena de renovación completa de los contratos pedidos: sus antecesores (renewedFromContractId)
+ * y sucesores. Un inquilino renovado tiene pagos en el contrato viejo y en el nuevo; si el reporte
+ * se pide por el contrato vigente, sin esto los pagos del viejo quedan afuera (caso Chividini nov-2026).
+ */
+const expandRenewalChain = async (groupId, ids) => {
+  const all = await prisma.contract.findMany({ where: { groupId }, select: { id: true, renewedFromContractId: true } });
+  const parent = new Map(all.map((c) => [c.id, c.renewedFromContractId]));
+  const children = new Map();
+  for (const c of all) {
+    if (!c.renewedFromContractId) continue;
+    if (!children.has(c.renewedFromContractId)) children.set(c.renewedFromContractId, []);
+    children.get(c.renewedFromContractId).push(c.id);
+  }
+  const out = new Set();
+  const stack = [...ids];
+  while (stack.length) {
+    const id = stack.pop();
+    if (!id || out.has(id) || !parent.has(id)) continue;
+    out.add(id);
+    if (parent.get(id)) stack.push(parent.get(id));
+    for (const ch of children.get(id) || []) stack.push(ch);
+  }
+  return [...out];
+};
+
 const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
   const { getEmpresaData, resolveOwnerBank, groupTransaccionesByFecha } = require('./reportDataService');
   const { getOrCreateMonthlyRecords, controlMensualSlot } = require('./monthlyRecordService');
   const { preloadDebtDependencies } = require('./debtService');
-  try { await getOrCreateMonthlyRecords(groupId, month, year); } catch (e) { /* el reporte igual se arma */ }
+  // `soloLectura`: auditorías sobre producción. Sin esto el reporte crea/refresca registros del mes.
+  if (!options.soloLectura) {
+    try { await getOrCreateMonthlyRecords(groupId, month, year); } catch (e) { /* el reporte igual se arma */ }
+  }
+
+  if (options.contractIds?.length) {
+    options = { ...options, contractIds: await expandRenewalChain(groupId, options.contractIds) };
+  }
 
   const empresa = await getEmpresaData(groupId);
   const contracts = await prisma.contract.findMany({
@@ -657,4 +690,5 @@ module.exports = {
   liquidacionDisplayLines,
   getPagosDelMes, getLiquidacionPorFecha, computeGrandTotalsPorFecha,
   buildPagadoDelMes, buildDeudaDelMes, calcHonorarios, monthRange, MONTH_NAMES,
+  expandRenewalChain,
 };

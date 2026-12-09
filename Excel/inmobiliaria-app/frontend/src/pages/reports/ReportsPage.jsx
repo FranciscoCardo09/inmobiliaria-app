@@ -191,7 +191,8 @@ function LiquidacionTab({ groupId }) {
   const [soloConPago, setSoloConPago] = useState(false)
   const [showOwnerNotifyModal, setShowOwnerNotifyModal] = useState(false)
 
-  const { contracts } = useContracts(groupId, { status: 'ACTIVE' })
+  // Todos los contratos (también renovados, rescindidos y finalizados): sus pagos viven en el reporte.
+  const { contracts } = useContracts(groupId)
   const { owners } = useOwners(groupId)
   const { sendOwnerReport } = useNotifications(groupId)
   const { data: allData, isLoading, refetch, isFetching, dataUpdatedAt } = useLiquidacionAll(groupId, {
@@ -208,7 +209,8 @@ function LiquidacionTab({ groupId }) {
       const type = c.contractType === 'PROPIETARIO' ? 'PROP' : 'INQ'
       const tenant = c.tenants?.[0]?.name || c.tenant?.name || 'Sin inquilino'
       const name = c.contractType === 'PROPIETARIO' ? (c.property?.owner?.name || 'Propietario') : tenant
-      return { value: c.id, label: `[${type}] ${c.property?.address || 'Sin dirección'} - ${name}` }
+      const estado = { RENEWED: ' [RENOVADO]', TERMINATED: ' [FINALIZADO]', RESCINDED: ' [RESCINDIDO]', EXPIRED: ' [VENCIDO]' }[c.status] || ''
+      return { value: c.id, label: `[${type}] ${c.property?.address || 'Sin dirección'} - ${name}${estado}` }
     })
   }, [contracts])
 
