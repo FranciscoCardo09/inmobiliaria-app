@@ -205,11 +205,13 @@ function LiquidacionTab({ groupId }) {
   const { downloadPDFPost, downloadDOCXPost, downloadHTMLPost, downloadExcelPost } = useReportDownload(groupId)
 
   const contractOptions = useMemo(() => {
-    return (contracts || []).map((c) => {
+    // Un inquilino renovado = una sola opción: el contrato vigente (los renovados ya no se listan;
+    // el reporte trae sus meses igual, por la cadena de renovación).
+    return (contracts || []).filter((c) => c.status !== 'RENEWED').map((c) => {
       const type = c.contractType === 'PROPIETARIO' ? 'PROP' : 'INQ'
       const tenant = c.tenants?.[0]?.name || c.tenant?.name || 'Sin inquilino'
       const name = c.contractType === 'PROPIETARIO' ? (c.property?.owner?.name || 'Propietario') : tenant
-      const estado = { RENEWED: ' [RENOVADO]', TERMINATED: ' [FINALIZADO]', RESCINDED: ' [RESCINDIDO]', EXPIRED: ' [VENCIDO]' }[c.status] || ''
+      const estado = { TERMINATED: ' [FINALIZADO]', RESCINDED: ' [RESCINDIDO]', EXPIRED: ' [VENCIDO]' }[c.status] || ''
       return { value: c.id, label: `[${type}] ${c.property?.address || 'Sin dirección'} - ${name}${estado}` }
     })
   }, [contracts])
