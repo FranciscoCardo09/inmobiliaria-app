@@ -34,6 +34,9 @@ const formatInputCurrency = (value) => {
   return '$' + Math.round(num).toLocaleString('es-AR')
 }
 
+// Centavos exactos para comparar montos (evita falsos positivos por flotantes).
+const round2Money = (n) => Math.round(n * 100) / 100
+
 const formatDateLocal = (dateStr) => {
   if (!dateStr) return '-'
   const d = new Date(dateStr)
@@ -74,7 +77,7 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
   const blocker = orderCheck?.blockingPeriod
 
   // Recalculate punitorios when date changes
-  const { data: preview, error: previewError } = useDebtPunitoryPreview(groupId, debt?.id, paymentDate)
+  const { data: preview, error: previewError, isPending: isPreviewPending } = useDebtPunitoryPreview(groupId, debt?.id, paymentDate)
   const { cancelPayment, isCancelingPayment, payDebtsBulk, isPayingBulk } = useDebts(groupId)
 
   // "Pagar varias": qué deudas entran (prefijo contiguo; ver utils/bulkDebtAllocation).
@@ -134,6 +137,9 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
         paymentMethod,
         observations: observations || undefined,
         forgivePunitorios,
+        // Cotización que vio el operador: si el total cambió al cobrar, el backend rechaza (409).
+        // Sin preview (fallback a liveCurrentTotal) no se envía, para no comparar contra "hoy".
+        expectedTotal: preview ? totalToPay : undefined,
       })
 
       // Auto-download receipt PDF for cash payments
@@ -200,6 +206,10 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
   // Considerar pago completo si la diferencia es menor a $1 (tolerancia por redondeo)
   const difference = totalToPay - parsedAmount
   const isPartial = parsedAmount > 0 && difference > 1
+  // Pago de más (p. ej. $600.000 sobre una cotización de $599.980,17): el excedente queda como
+  // saldo a favor del mes siguiente. Caso Molina sep-2026. Se avisa, no se bloquea.
+  const overpayAmount = parsedAmount > 0 ? round2Money(parsedAmount - totalToPay) : 0
+  const isOverpay = overpayAmount > 1
 
   // Reemplaza este modal por el de pago múltiple (mismo patrón que PaymentRegistrationModal).
   if (showBulkModal) {
@@ -493,6 +503,13 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
                 setDisplayAmount(formatInputCurrency(amount))
               }}
             />
+            {isOverpay && (
+              <label className="label">
+                <span className="label-text-alt text-error font-medium">
+                  Estás cobrando {formatCurrency(overpayAmount)} de más: quedará como saldo a favor del mes siguiente
+                </span>
+              </label>
+            )}
             {isPartial && (
               <label className="label">
                 <span className="label-text-alt text-warning">
@@ -582,7 +599,7 @@ export default function DebtPaymentModal({ debt: debtProp, groupId, onPay, isPay
             size="sm"
             loading={isPaying}
             onClick={handleSubmit}
-            disabled={!amount || amount <= 0 || !!previewError}
+            disabled={!amount || amount <= 0 || !!previewError || isPreviewPending}
           >
             <CurrencyDollarIcon className="w-4 h-4" />
             Pagar Deuda

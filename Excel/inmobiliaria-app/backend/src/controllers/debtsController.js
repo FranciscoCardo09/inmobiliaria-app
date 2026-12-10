@@ -1,6 +1,6 @@
 // Debts Controller - Gestión de deudas y punitorios
 const ApiResponse = require('../utils/apiResponse');
-const { parsePaymentAmount, parsePaymentDate, parsePaymentMethod } = require('../utils/paymentInput');
+const { parsePaymentAmount, parseExpectedTotal, parsePaymentDate, parsePaymentMethod } = require('../utils/paymentInput');
 const {
   getOpenDebts,
   getDebts,
@@ -121,6 +121,7 @@ const payDebtHandler = async (req, res, next) => {
     const parsedAmount = parsePaymentAmount(amount);
     const parsedDate = parsePaymentDate(paymentDate);
     const parsedMethod = parsePaymentMethod(paymentMethod);
+    const { expectedTotal } = req.body;
 
     // Verificar que la deuda pertenece al grupo
     const debt = await prisma.debt.findUnique({ where: { id } });
@@ -134,11 +135,15 @@ const payDebtHandler = async (req, res, next) => {
       parsedDate,
       parsedMethod,
       observations,
-      forgivePunitorios || false
+      forgivePunitorios || false,
+      parseExpectedTotal(expectedTotal)
     );
 
     return ApiResponse.success(res, result, 'Pago de deuda registrado');
   } catch (error) {
+    if (error.code === 'QUOTE_CHANGED') {
+      return ApiResponse.conflict(res, error.message);
+    }
     if (error.message === 'Esta deuda ya está pagada' || error.code === 'ORDER_BLOCK' || error.code === 'PAYMENT_INPUT' || error.code === 'PAYMENT_BLOCKED') {
       return ApiResponse.badRequest(res, error.message);
     }

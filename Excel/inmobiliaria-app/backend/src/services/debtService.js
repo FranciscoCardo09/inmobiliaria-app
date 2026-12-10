@@ -877,8 +877,13 @@ const calculateDebtPunitory = async (debt, paymentDate = getTodayLocalString(), 
 /**
  * Pagar una deuda (total o parcial).
  * Recalcula punitorios al momento del pago.
+ *
+ * `expectedTotal` (opcional): el total que vio el operador en el modal al cargar el pago. Si
+ * el total real al cobrar difiere más de $1 (cambió la fecha, otro pago, un recálculo), se
+ * rechaza con QUOTE_CHANGED y no se escribe nada. Caso Molina sep-2026: el operador cobró
+ * $600.000 sobre una cotización de $599.980,17 y el desvío quedó como saldo a favor.
  */
-const payDebt = async (debtId, amount, paymentDate, paymentMethod = 'EFECTIVO', observations = null, forgivePunitorios = false) => {
+const payDebt = async (debtId, amount, paymentDate, paymentMethod = 'EFECTIVO', observations = null, forgivePunitorios = false, expectedTotal = null) => {
   // Lectura previa SOLO para el chequeo de orden cronológico y el fail-fast (no usar
   // estos campos para ningún cálculo numérico: se releen frescos bajo el lock más abajo).
   const debtPre = await prisma.debt.findUnique({
@@ -957,6 +962,13 @@ const payDebt = async (debtId, amount, paymentDate, paymentMethod = 'EFECTIVO', 
     // un saldo a favor falso (y el modal mostraba menos plata que el Control Mensual).
     const totalPunitoryOwed = forgivePunitorios ? 0 : round2((unpaidAccumulatedPunitory || 0) + punitoryAmount);
     const totalWithPunitory = remainingBase + totalPunitoryOwed;
+
+    // Cotización bloqueada: mismo total que devuelve el preview (punitory-preview), sin escribir nada.
+    if (expectedTotal !== null && expectedTotal !== undefined && Math.abs(round2(expectedTotal) - totalWithPunitory) > 1) {
+      throw Object.assign(new Error(
+        `El total cambió desde que cargaste el pago (ahora es $${round2(totalWithPunitory).toLocaleString('es-AR')}). Revisá el monto y volvé a cobrar.`
+      ), { code: 'QUOTE_CHANGED', currentTotal: round2(totalWithPunitory) });
+    }
 
     // Crear registro de pago
     const debtPayment = await tx.debtPayment.create({

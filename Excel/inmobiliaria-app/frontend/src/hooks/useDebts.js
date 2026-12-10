@@ -61,8 +61,10 @@ export const useDebts = (groupId, filters = {}) => {
       await invalidateDebtRelated(variables.debtId)
       toast.success('Pago de deuda registrado')
     },
-    onError: (error) => {
+    onError: (error, variables) => {
       toast.error(error.response?.data?.message || 'Error al pagar deuda')
+      // 409 = el total cambió desde que se cargó el modal: refrescar la cotización.
+      if (error.response?.status === 409) invalidateDebtRelated(variables.debtId)
     },
   })
 

@@ -80,6 +80,12 @@ function parsePaymentDate(value, today = getTodayLocalString()) {
   return str;
 }
 
+/** Cotización que vio el operador (opcional): sin valor → null (no se valida). */
+function parseExpectedTotal(value) {
+  if (value === undefined || value === null || value === '') return null;
+  return parsePaymentAmount(value);
+}
+
 /** Medio de pago. Sin valor → EFECTIVO; 'TRANSFER' (valor viejo) → TRANSFERENCIA. */
 function parsePaymentMethod(value) {
   if (value === undefined || value === null || value === '') return 'EFECTIVO';
@@ -92,6 +98,7 @@ function parsePaymentMethod(value) {
 module.exports = {
   PaymentInputError,
   parsePaymentAmount,
+  parseExpectedTotal,
   parsePaymentDate,
   parsePaymentMethod,
   PAYMENT_METHODS,
