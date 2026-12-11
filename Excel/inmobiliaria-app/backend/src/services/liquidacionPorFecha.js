@@ -448,12 +448,12 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
     try { await getOrCreateMonthlyRecords(groupId, month, year); } catch (e) { /* el reporte igual se arma */ }
   }
 
-  const index = await renewalIndex(groupId);
+  // Lecturas independientes en paralelo (antes eran en serie: el reporte tardaba la suma de todas).
+  const [index, empresa] = await Promise.all([renewalIndex(groupId), getEmpresaData(groupId)]);
   if (options.contractIds?.length) {
     options = { ...options, contractIds: chainFrom(index, options.contractIds) };
   }
 
-  const empresa = await getEmpresaData(groupId);
   const contractInclude = {
     tenant: true,
     contractTenants: { include: { tenant: true }, orderBy: { isPrimary: 'desc' } },
@@ -470,23 +470,31 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
   const ids = contracts.map((c) => c.id);
   if (!ids.length) return [];
 
-  const txs = await getPagosDelMes(groupId, month, year, { contractIds: ids });
   const monthStart = new Date(year, month - 1, 1, 0, 0, 0);
-
-  // Meses que deben, hasta el mes del reporte inclusive.
-  const owingRecords = await prisma.monthlyRecord.findMany({
-    where: {
-      contractId: { in: ids },
-      OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lte: month } }],
-      AND: [{ OR: [{ status: { in: ['PENDING', 'PARTIAL'] } }, { debt: { status: { in: ['OPEN', 'PARTIAL'] } } }] }],
-    },
-    include: {
-      services: { include: { conceptType: true } },
-      transactions: { include: { concepts: true }, orderBy: { createdAt: 'asc' } },
-      debt: { include: { payments: { orderBy: { createdAt: 'asc' } } } },
-    },
-    orderBy: [{ periodYear: 'asc' }, { periodMonth: 'asc' }],
-  });
+  const today = getTodayLocalString();
+  const { findUnclosedOwingRecords, lastClosedKey } = require('./unclosedMonths');
+  // Todo lo que depende sólo de los contratos, en paralelo: pagos del mes, meses que deben
+  // (hasta el mes del reporte inclusive) y el último cierre + meses sin cerrar que deben.
+  // Los meses sin cerrar siguen la MISMA regla que "Pagar varios" y el bloqueo de cobro.
+  const [txs, owingRecords, capKey, unclosedList] = await Promise.all([
+    getPagosDelMes(groupId, month, year, { contractIds: ids }),
+    prisma.monthlyRecord.findMany({
+      where: {
+        contractId: { in: ids },
+        OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lte: month } }],
+        AND: [{ OR: [{ status: { in: ['PENDING', 'PARTIAL'] } }, { debt: { status: { in: ['OPEN', 'PARTIAL'] } } }] }],
+      },
+      include: {
+        services: { include: { conceptType: true } },
+        transactions: { include: { concepts: true }, orderBy: { createdAt: 'asc' } },
+        debt: { include: { payments: { orderBy: { createdAt: 'asc' } } } },
+      },
+      orderBy: [{ periodYear: 'asc' }, { periodMonth: 'asc' }],
+    }),
+    lastClosedKey(groupId, today),
+    findUnclosedOwingRecords({ groupId, contractIds: ids, today }),
+  ]);
+  const unclosedIds = new Set(unclosedList.map((x) => x.record.id));
   const openDebts = owingRecords.map((r) => r.debt).filter((d) => d && d.status !== 'PAID');
   const debtPreloaded = openDebts.length ? await preloadDebtDependencies(openDebts) : null;
   const holidaysByYear = new Map();
@@ -581,13 +589,8 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
   for (const row of rows.values()) row.porMes.sort((a, b) => monthKey(a.periodMonth, a.periodYear) - monthKey(b.periodMonth, b.periodYear));
 
   // 2) Deudas: todos los meses que debe hasta el mes del reporte. Un mes SIN Deuda ya pasado
-  // el último cierre cuenta sólo si `findUnclosedOwingRecords` lo considera un mes que debe:
-  // la MISMA regla que usan "Pagar varios" y el bloqueo de cobro (ignora los registros
-  // fantasma anteriores al primer mes con plata o con Deuda del contrato).
-  const { findUnclosedOwingRecords, lastClosedKey } = require('./unclosedMonths');
-  const today = getTodayLocalString();
-  const capKey = await lastClosedKey(groupId, today);
-  const unclosedIds = new Set((await findUnclosedOwingRecords({ groupId, contractIds: ids, today })).map((x) => x.record.id));
+  // el último cierre cuenta sólo si `findUnclosedOwingRecords` lo considera un mes que debe
+  // (capKey / unclosedIds, calculados arriba en paralelo).
   for (const record of owingRecords) {
     const contract = contractById.get(record.contractId);
     if (!contract) continue;
