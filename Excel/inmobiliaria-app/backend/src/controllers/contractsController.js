@@ -8,6 +8,7 @@ const prisma = require('../lib/prisma');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { parseLocalDate, getTodayLocalString } = require('../utils/dateUtils');
+const { deriveStartMonth } = require('../utils/contractMonth');
 const { ensureDebtsAfterMutation } = require('../services/unclosedMonths');
 const contractService = require('../services/contractService');
 const enrichContract = contractService.enrichContract;
@@ -237,11 +238,8 @@ const createContract = async (req, res, next) => {
     // was at when it started.  This prevents double-counting in enrichContract().
     const parsedStartDate = parseLocalDate(resolvedStartDate);
     const nowForStart = new Date();
-    const elapsedMonths =
-      (nowForStart.getFullYear() - parsedStartDate.getFullYear()) * 12 +
-      (nowForStart.getMonth() - parsedStartDate.getMonth());
     const userCurrentMonth = currentMonth ? parseInt(currentMonth, 10) : 1;
-    const startMonthVal = Math.max(1, userCurrentMonth - elapsedMonths);
+    const startMonthVal = deriveStartMonth(parsedStartDate, userCurrentMonth, nowForStart);
 
     let nextAdjMonth = null;
     if (adjustmentIndexId) {
@@ -350,12 +348,9 @@ const updateContract = async (req, res, next) => {
     if (startDate || durationMonths !== undefined || currentMonth !== undefined) {
       const effectiveStartDate = new Date(data.startDate || contract.startDate);
       const nowForStart = new Date();
-      const elapsedMonths =
-        (nowForStart.getFullYear() - effectiveStartDate.getFullYear()) * 12 +
-        (nowForStart.getMonth() - effectiveStartDate.getMonth());
       const userCurrentMonth = currentMonth !== undefined ? parseInt(currentMonth, 10) : (contract.currentMonth || 1);
 
-      data.startMonth = Math.max(1, userCurrentMonth - elapsedMonths);
+      data.startMonth = deriveStartMonth(effectiveStartDate, userCurrentMonth, nowForStart);
       if (currentMonth !== undefined) {
         data.currentMonth = parseInt(currentMonth, 10);
       }

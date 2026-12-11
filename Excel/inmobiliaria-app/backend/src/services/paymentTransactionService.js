@@ -7,6 +7,7 @@ const { recalculateMonthlyRecord, recalculateMultipleRecords } = require('./mont
 const { canPayCurrentMonth, ensureDebtsForContractChain } = require('./debtService');
 
 const prisma = require('../lib/prisma');
+const { contractMonthOfRecord } = require('../utils/contractMonth');
 
 const RECORD_SELECT = {
   id: true, groupId: true, contractId: true, monthNumber: true,
@@ -17,7 +18,7 @@ const RECORD_SELECT = {
   contract: {
     select: {
       id: true, punitoryStartDay: true, punitoryGraceDay: true, punitoryPercent: true,
-      rescindedAt: true,
+      rescindedAt: true, startDate: true, startMonth: true, durationMonths: true,
     },
   },
   services: {
@@ -435,8 +436,8 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
       type: isMultaRescision ? 'MULTA_RESCISION' : 'ALQUILER',
       amount: rentPay,
       description: isMultaRescision
-        ? `Multa Rescisión mes ${record.monthNumber}${isPartialRent ? ' (pago parcial)' : ''}`
-        : `Alquiler mes ${record.monthNumber}${isPartialRent ? ' (pago parcial)' : ''}`,
+        ? `Multa Rescisión mes ${contractMonthOfRecord(record)}${isPartialRent ? ' (pago parcial)' : ''}`
+        : `Alquiler mes ${contractMonthOfRecord(record)}${isPartialRent ? ' (pago parcial)' : ''}`,
     });
   }
 

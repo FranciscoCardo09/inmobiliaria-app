@@ -26,6 +26,7 @@ const { computeCoverage, applyCascade, RENT_TYPES, DISCOUNT_CATS } = require('..
 const { formatServiceLabel } = require('../utils/serviceLabel');
 const { numeroATexto } = require('../utils/helpers');
 const { getTodayLocalString } = require('../utils/dateUtils');
+const { contractMonthOfRecord } = require('../utils/contractMonth');
 
 const MONTH_NAMES = ['', 'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
 const CATEGORIA_QUE_RESTA_HONORARIOS = 'DESCUENTO';
@@ -555,7 +556,7 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
       contratoId: record.contractId,
       periodMonth: record.periodMonth, periodYear: record.periodYear,
       periodLabel: `${MONTH_NAMES[record.periodMonth]} ${record.periodYear}`,
-      mesContrato: record.monthNumber,
+      mesContrato: contractMonthOfRecord(record),
       renglones: p.renglones,
       subtotal: round2(p.cash - p.sobrepago),
       saldoAFavorGenerado: p.sobrepago,

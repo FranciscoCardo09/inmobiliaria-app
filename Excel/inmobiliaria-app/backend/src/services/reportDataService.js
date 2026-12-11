@@ -7,6 +7,7 @@ const { formatServiceLabel } = require('../utils/serviceLabel');
 // corre sin TZ configurada (= UTC); usar `new Date()` crudo como "hoy" en un
 // cálculo de punitorios cuenta un día de más entre las 21:00 y las 23:59 ART.
 const { getTodayLocalString, getTodayLocalDate } = require('../utils/dateUtils');
+const { contractMonthOfRecord } = require('../utils/contractMonth');
 
 const prisma = require('../lib/prisma');
 
@@ -233,7 +234,7 @@ const getEstadoCuentasData = async (groupId, contractId) => {
     periodo: `${MONTH_NAMES[r.periodMonth]} ${r.periodYear}`,
     periodMonth: r.periodMonth,
     periodYear: r.periodYear,
-    mesContrato: r.monthNumber,
+    mesContrato: contractMonthOfRecord({ ...r, contract }),
     alquiler: r.rentAmount,
     servicios: r.servicesTotal,
     punitorios: r.punitoryAmount,
@@ -596,12 +597,12 @@ const getPagoEfectivoFromRecord = async (groupId, monthlyRecordId, transactionId
 
     // Usar número de recibo de la transacción si lo tiene, sino generar uno
     receiptNumber = targetTx.receiptNumber ||
-      `REC-${record.periodYear}${String(record.periodMonth).padStart(2, '0')}-${record.monthNumber}-P${txs.indexOf(targetTx) + 1}`;
+      `REC-${record.periodYear}${String(record.periodMonth).padStart(2, '0')}-${contractMonthOfRecord(record)}-P${txs.indexOf(targetTx) + 1}`;
   } else {
     // Recibo global del registro (comportamiento original)
     fecha = txs[txs.length - 1]?.paymentDate || new Date();
     paymentMethod = txs[txs.length - 1]?.paymentMethod || 'EFECTIVO';
-    receiptNumber = `REC-${record.periodYear}${String(record.periodMonth).padStart(2, '0')}-${record.monthNumber}`;
+    receiptNumber = `REC-${record.periodYear}${String(record.periodMonth).padStart(2, '0')}-${contractMonthOfRecord(record)}`;
 
     // Punitorio REAL del período a mostrar (no el congelado `record.punitoryAmount`):
     //  - Sin deuda: suma de los conceptos PUNITORIOS de todas las transacciones.
@@ -667,8 +668,8 @@ const getPagoEfectivoFromRecord = async (groupId, monthlyRecordId, transactionId
       })();
       conceptos.push({
         concepto: isMultaRescision
-          ? `Multa Rescisión ${mesLabel} (Mes ${record.monthNumber})`
-          : `Alquiler ${mesLabel} (Mes ${record.monthNumber})`,
+          ? `Multa Rescisión ${mesLabel} (Mes ${contractMonthOfRecord(record)})`
+          : `Alquiler ${mesLabel} (Mes ${contractMonthOfRecord(record)})`,
         importe: record.rentAmount,
       });
     }
@@ -907,7 +908,7 @@ const getControlMensualData = async (groupId, month, year) => {
       dueno: r.contract.property.owner?.name || '',
       inquilino: getTenantsName(r.contract),
       propiedad: r.contract.property.address,
-      mesContrato: r.monthNumber,
+      mesContrato: contractMonthOfRecord({ ...r, contract: r.contract }),
       alquiler: r2(r.rentAmount),
       servicios: r2(r.servicesTotal),
       serviciosDetalle,

@@ -9,6 +9,7 @@ const { sumPunitoryConcepts } = require('../utils/helpers');
 // cálculo de punitorios cuenta un día de más entre las 21:00 y las 23:59 ART.
 const { getTodayLocalString, getTodayLocalDate } = require('../utils/dateUtils');
 const { sweepSupersededContracts } = require('./contractSweepService');
+const { getMonthNumber } = require('../utils/contractMonth');
 
 const prisma = require('../lib/prisma');
 
@@ -28,15 +29,8 @@ function getCalendarPeriod(contract, monthNumber) {
 
 /**
  * Calculate which contract month number corresponds to a given calendar month/year
+ * (fórmula única en utils/contractMonth.js, compartida con recibos y Liquidación).
  */
-function getMonthNumber(contract, periodMonth, periodYear) {
-  const startDate = new Date(contract.startDate);
-  const startCalMonth = startDate.getMonth() + 1;
-  const startCalYear = startDate.getFullYear();
-
-  const totalMonthsDiff = (periodYear - startCalYear) * 12 + (periodMonth - startCalMonth);
-  return contract.startMonth + totalMonthsDiff;
-}
 
 /**
  * Check if a monthNumber falls inside the contract's [startMonth..endMonth] range.
