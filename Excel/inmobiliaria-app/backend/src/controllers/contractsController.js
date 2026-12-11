@@ -15,6 +15,7 @@ const enrichContract = contractService.enrichContract;
 const { validateRenewalStartDate } = contractService;
 const { repairContractRecordMonthNumbers } = require('../services/monthlyRecordService');
 const { sweepSupersededContracts } = require('../services/contractSweepService');
+const { findOverlappingContract, occupancyConflictMessage } = require('../services/propertyOccupancy');
 
 // GET /api/groups/:groupId/contracts
 const getContracts = async (req, res, next) => {
@@ -214,29 +215,26 @@ const createContract = async (req, res, next) => {
       return ApiResponse.badRequest(res, 'Propiedad invalida');
     }
 
-    // Check no other active contract of the SAME TYPE on this property
-    // (allows 1 INQUILINO + 1 PROPIETARIO active simultaneously)
-    // A-13 (AUDITORIA_FUNCIONAL_2026-07-10.md): un contrato rescindido queda
-    // active=true para siempre (rescindContract nunca lo desactiva, para no
-    // ocultar su historial del filtro de getOrCreateMonthlyRecords). Sin
-    // `rescindedAt: null` acá, la propiedad quedaba bloqueada indefinidamente
-    // tras una rescisión. Decisión del usuario (2026-07-12): ignorar
-    // contratos rescindidos en el chequeo de ocupación, sin tocar `active`.
-    const activeContract = await prisma.contract.findFirst({
-      where: { propertyId, active: true, rescindedAt: null, contractType: resolvedContractType },
+    const parsedStartDate = parseLocalDate(resolvedStartDate);
+
+    // ¿La propiedad está libre? Bloquea solo otro contrato del MISMO TIPO
+    // (se permiten 1 INQUILINO + 1 PROPIETARIO a la vez) que esté active, no
+    // rescindido (A-13) y cuyo rango de fechas SE SUPERPONGA con el nuevo.
+    // Un contrato vencido sigue active=true para siempre y no ocupa nada
+    // (caso Rivarola, dic-2026). Ver services/propertyOccupancy.js.
+    const activeContract = await findOverlappingContract(prisma, {
+      propertyId,
+      contractType: resolvedContractType,
+      startDate: parsedStartDate,
+      durationMonths: resolvedDurationMonths,
     });
     if (activeContract) {
-      const typeLabel = resolvedContractType === 'PROPIETARIO' ? 'obligación de propietario' : 'contrato de inquilino';
-      return ApiResponse.conflict(
-        res,
-        `Esta propiedad ya tiene un/a ${typeLabel} activo/a. Finalícelo primero.`
-      );
+      return ApiResponse.conflict(res, occupancyConflictMessage(activeContract, resolvedContractType));
     }
 
     // Derive startMonth: user provides "current month of contract today",
     // we subtract elapsed months since startDate to get what month the contract
     // was at when it started.  This prevents double-counting in enrichContract().
-    const parsedStartDate = parseLocalDate(resolvedStartDate);
     const nowForStart = new Date();
     const userCurrentMonth = currentMonth ? parseInt(currentMonth, 10) : 1;
     const startMonthVal = deriveStartMonth(parsedStartDate, userCurrentMonth, nowForStart);
@@ -740,16 +738,20 @@ const assignTenantToProperty = async (req, res, next) => {
       return ApiResponse.badRequest(res, 'Inquilino invalido');
     }
 
-    // A-13: ver comentario equivalente en createContract — ignorar rescindidos.
-    const activeContract = await prisma.contract.findFirst({
-      where: { propertyId, active: true, rescindedAt: null, contractType: 'INQUILINO' },
-    });
-    if (activeContract) {
-      return ApiResponse.conflict(res, 'Esta propiedad ya tiene un contrato activo');
-    }
-
     if (!startDate || !baseRent || !durationMonths) {
       return ApiResponse.badRequest(res, 'Fecha inicio, duración y monto son requeridos');
+    }
+
+    // Ver comentario equivalente en createContract: ocupación = superposición
+    // de fechas, no `active` (caso Rivarola).
+    const activeContract = await findOverlappingContract(prisma, {
+      propertyId,
+      contractType: 'INQUILINO',
+      startDate: parseLocalDate(startDate),
+      durationMonths: parseInt(durationMonths, 10),
+    });
+    if (activeContract) {
+      return ApiResponse.conflict(res, occupancyConflictMessage(activeContract, 'INQUILINO'));
     }
 
     // CORREGIDO: usar lógica correcta de ajustes
@@ -1006,22 +1008,21 @@ const renewContract = async (req, res, next) => {
     }
 
     // Check no other active contract of the same type on the same property
-    // A-13: ver comentario equivalente en createContract — ignorar rescindidos.
-    const duplicate = await prisma.contract.findFirst({
-      where: {
-        groupId,
-        propertyId: oldContract.propertyId,
-        contractType: oldContract.contractType,
-        active: true,
-        rescindedAt: null,
-        // Un contrato con renewedAt ya tiene sucesor: es el viejo de otra
-        // renovación anticipada, no una ocupación en disputa.
-        renewedAt: null,
-        id: { not: id },
-      },
+    // whose dates overlap the renewal. Ver comentario equivalente en
+    // createContract: un contrato vencido no ocupa nada (caso Rivarola).
+    const duplicate = await findOverlappingContract(prisma, {
+      groupId,
+      propertyId: oldContract.propertyId,
+      contractType: oldContract.contractType,
+      startDate: parseLocalDate(startDate),
+      durationMonths: parseInt(durationMonths, 10),
+      excludeId: id,
+      // Un contrato con renewedAt ya tiene sucesor: es el viejo de otra
+      // renovación anticipada, no una ocupación en disputa.
+      extraWhere: { renewedAt: null },
     });
     if (duplicate) {
-      return ApiResponse.badRequest(res, 'Ya existe otro contrato activo del mismo tipo para esta propiedad');
+      return ApiResponse.badRequest(res, occupancyConflictMessage(duplicate, oldContract.contractType));
     }
 
     // Validate adjustment index

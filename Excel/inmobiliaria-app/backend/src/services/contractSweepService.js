@@ -15,17 +15,9 @@
 
 const prisma = require('../lib/prisma');
 
-/**
- * Calcula la fecha de vencimiento sin depender de contractService (evita un
- * require circular con monthlyRecordService). Misma aritmética que
- * contractService.computeEndDate.
- */
-const endDateOf = (c) => {
-  const end = new Date(c.startDate);
-  end.setMonth(end.getMonth() + c.durationMonths);
-  end.setDate(end.getDate() - 1);
-  return end;
-};
+// Fecha de vencimiento: la regla vive en propertyOccupancy (módulo sin prisma,
+// así no hay require circular con monthlyRecordService).
+const { contractEndDate: endDateOf } = require('./propertyOccupancy');
 
 /**
  * Desactiva los contratos ya sucedidos por una renovación anticipada cuyo rango
