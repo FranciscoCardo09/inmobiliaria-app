@@ -6,10 +6,12 @@
  * Todas dibujan el MISMO recuadro por contrato (`liquidacionBox`) y los mismos totales
  * (`computeGrandTotalsPorFecha`): no hay cálculo propio en ningún formato.
  *
- * Diseño (usuario, 2026-12-04): cada contrato es un recuadro con borde, encabezado (dirección e
- * inquilino; cobrado y deuda a la derecha), secciones "Pagos de <mes>" y "Deudas" con los
- * importes en columna y totales con raya. La lista de pagos (fecha / medio / monto) NO va en el
- * recuadro: va abajo, en "Pagos registrados". Sin colores nuevos: negro, grises y el rojo de deuda.
+ * Diseño Word/HTML (usuario, 2026-12-04): cada contrato es un recuadro con borde, encabezado
+ * (dirección e inquilino; cobrado y deuda a la derecha), secciones "Pagos de <mes>" y "Deudas"
+ * con los importes en columna y totales con raya. La lista de pagos (fecha / medio / monto) NO va
+ * en el recuadro: va abajo, en "Pagos registrados".
+ * El PDF volvió al diseño de la Liquidación General de noviembre-2026 (usuario, 2026-12-13): ver
+ * la sección PDF.
  */
 
 const PDFDocument = require('pdfkit');
@@ -69,123 +71,137 @@ const totalsLines = (t) => [
 // ============================================================================
 // PDF
 // ============================================================================
+//
+// Diseño (usuario, 2026-12-13): el de la Liquidación General de noviembre-2026. Un recuadro
+// claro por contrato con los renglones ("Alquiler <mes> (Mes N)", servicios, punitorios),
+// barras negras de totales, honorarios UNA sola vez (no dentro del recuadro), "Pagos
+// registrados" en tabla con su resumen y los datos bancarios al final, en su propio recuadro.
+// Sólo presentación: todos los importes salen de liquidacionBox / computeGrandTotalsPorFecha.
+
+const AZUL = '#0066CC';
+const ROJO = '#CC0000';
+
+/** "Alquiler" → "Alquiler Diciembre 2026 (Mes 3)"; conserva el sufijo ("(ajuste 6,72%)"). */
+const alquilerConPeriodo = (concepto, mes) => {
+  if (!mes || !/^Alquiler\b/.test(concepto || '')) return concepto;
+  return `Alquiler ${mes.periodLabel}${mes.mesContrato ? ` (Mes ${mes.mesContrato})` : ''}${concepto.slice('Alquiler'.length)}`;
+};
+
+/** Renglones del recuadro de un contrato, en el orden de noviembre. */
+const boxItemsPDF = (row, box) => {
+  const items = [];
+  const pagos = box.secciones.find((s) => !s.total?.deuda);
+  const deudas = box.secciones.find((s) => s.total?.deuda);
+
+  if (deudas) {
+    items.push({ k: 'title', text: 'Deudas acumuladas' });
+    for (const g of deudas.grupos) {
+      items.push({ k: 'line', text: `Período ${g.titulo}`, amount: g.pie?.importe, color: ROJO });
+      for (const l of g.lineas) items.push({ k: 'sub', text: l.concepto, amount: l.importe });
+    }
+    items.push({ k: 'total', text: 'Total deuda', amount: deudas.total.importe, color: ROJO });
+  }
+  if (pagos) {
+    if (deudas) items.push({ k: 'title', text: pagos.titulo });
+    if (pagos.vacio) items.push({ k: 'empty', text: pagos.vacio });
+    // Cada mes de origen empieza con su "Alquiler <mes> (Mes N)"; entre meses, un respiro.
+    pagos.grupos.forEach((g, i) => {
+      const mes = row.porMes?.[i];
+      if (i > 0) items.push({ k: 'gap' });
+      for (const l of g.lineas) {
+        items.push({ k: 'line', text: l.tipo === 'ALQUILER' ? alquilerConPeriodo(l.concepto, mes) : l.concepto, amount: l.importe });
+      }
+    });
+    if (pagos.nota) items.push({ k: 'line', text: 'Saldo a favor generado', amount: pagos.nota.importe, color: AZUL });
+  }
+  return items;
+};
+
+const ITEM_H = { title: 15, gap: 5, line: 15, sub: 12, total: 18, empty: 15 };
 
 /**
- * Dibuja el recuadro de un contrato. Si no entra en lo que queda de la página empieza en una
- * nueva; si es más alto que una página entera, el borde se corta al pie y sigue en la próxima
- * con "(continúa)".
+ * Recuadro de un contrato (estilo noviembre). Si no entra en lo que queda de la página empieza en
+ * una nueva; si es más alto que una página entera se corta y sigue con "(continúa)".
  */
-const drawBoxPDF = (doc, P, state, box, currency) => {
+const drawBoxPDF = (doc, P, state, row, currency) => {
   const { C, PAGE, W, F } = P;
   const L = PAGE.margin;
-  const PAD = 12;
-  const R = L + W - PAD;
-  const bottom = PAGE.height - PAGE.margin - 18;
-  const H = { header: 40, secTitle: 22, group: 16, line: 13, pie: 15, total: 20, nota: 12, vacio: 18, gap: 6, hon: 13 };
+  const box = liquidacionBox(row);
+  const items = boxItemsPDF(row, box);
+  const bottom = PAGE.height - PAGE.margin - 20;
+  const debe = box.debe > 0.005;
+  const saldoAFavor = (row.saldoAFavorGenerado || 0) > 0.005;
+  const headH = debe ? 44 : 34;
+  const borderColor = debe ? '#FFCCCC' : saldoAFavor ? '#A0D0FF' : C.line;
+  const itemsH = items.reduce((s, it) => s + ITEM_H[it.k], 0);
+  const totalH = headH + itemsH + 6;
 
-  let need = H.header;
-  for (const sec of box.secciones) {
-    need += H.secTitle + (sec.vacio ? H.vacio : 0);
-    for (const g of sec.grupos) need += H.group + g.lineas.length * H.line + (g.pie ? H.pie : 0) + H.gap;
-    if (sec.total) need += H.total + (sec.nota ? H.nota : 0);
+  if (state.y + Math.min(totalH, bottom - PAGE.margin) > bottom) { doc.addPage(); state.y = PAGE.margin; }
+
+  // Partir los renglones en tramos por página (el fondo del recuadro va antes que el texto).
+  const tramos = [];
+  let cur = { top: state.y, head: true, items: [], h: headH };
+  for (const it of items) {
+    if (cur.top + cur.h + ITEM_H[it.k] + 6 > bottom) {
+      tramos.push(cur);
+      cur = { top: PAGE.margin, head: false, items: [], h: 18 };
+    }
+    cur.items.push(it);
+    cur.h += ITEM_H[it.k];
   }
-  if (box.honorarios) need += H.secTitle + H.hon * (2 + box.honorarios.gastosAMiCargo.length);
-  need += 8;
-  const pageBody = bottom - PAGE.margin;
-  if (state.y + Math.min(need, pageBody) > bottom) { doc.addPage(); state.y = PAGE.margin; }
+  tramos.push(cur);
 
-  let segTop = state.y;
-  const closeSeg = (yEnd) => P.strokeR(doc, L, segTop, W, yEnd - segTop, C.light, 0.8, 5);
-  const ensure = (h) => {
-    if (state.y + h <= bottom) return;
-    closeSeg(state.y + 4);
-    doc.addPage();
-    state.y = PAGE.margin; segTop = state.y;
-    doc.font(F.i).fontSize(8).fillColor(C.medium).text(`${box.titulo} (continúa)`, L + PAD, state.y + 6);
-    state.y += 20;
-  };
-  const amount = (txt, y, font = F.r, size = 9, color = C.dark) => {
-    doc.font(font).fontSize(size).fillColor(color).text(txt, L, y, { width: W - PAD, align: 'right' });
-  };
-  const rule = (y, x1 = L + PAD, color = C.line, lw = 0.5) => {
-    doc.strokeColor(color).lineWidth(lw).moveTo(x1, y).lineTo(R, y).stroke();
-  };
-
-  // Encabezado: banda gris clara con dirección / inquilino y cobrado / deuda.
-  const y0 = state.y;
-  P.fillR(doc, L, y0, W, H.header, C.cloud, 5);
-  doc.rect(L, y0 + H.header - 6, W, 6).fill(C.cloud);
-  doc.font(F.b).fontSize(10.5).fillColor(C.black).text(box.titulo, L + PAD, y0 + 8, { width: W - 190 });
-  doc.font(F.r).fontSize(8.5).fillColor(C.medium).text(box.subtitulo, L + PAD, y0 + 23, { width: W - 190 });
-  doc.font(F.r).fontSize(7).fillColor(C.medium).text('COBRADO EN EL MES', L, y0 + 7, { width: W - PAD, align: 'right', characterSpacing: 0.5 });
-  amount(fmt(box.cobrado, currency), y0 + 16, F.b, 10.5, C.black);
-  if (box.debe > 0.005) amount(`Debe ${fmt(box.debe, currency)}`, y0 + 29, F.r, 8, C.red);
-  doc.strokeColor(C.light).lineWidth(0.5).moveTo(L, y0 + H.header).lineTo(L + W, y0 + H.header).stroke();
-  state.y = y0 + H.header;
-
-  box.secciones.forEach((sec, si) => {
-    ensure(H.secTitle + H.group + H.line * 2);
-    if (si > 0) rule(state.y + 2, L, C.light, 0.5);
-    doc.font(F.b).fontSize(7.5).fillColor(C.dark).text(sec.titulo.toUpperCase(), L + PAD, state.y + 9, { characterSpacing: 0.8 });
-    state.y += H.secTitle;
-    if (sec.vacio) {
-      doc.font(F.i).fontSize(8.5).fillColor(C.medium).text(sec.vacio, L + PAD + 6, state.y + 2);
-      state.y += H.vacio;
+  tramos.forEach((tr, ti) => {
+    if (ti > 0) { doc.addPage(); }
+    const y0 = tr.top;
+    const h = tr.h + 6;
+    P.fillR(doc, L, y0, W, h, C.snow, 0);
+    P.strokeR(doc, L, y0, W, h, borderColor, 0.5, 0);
+    let iy;
+    if (tr.head) {
+      doc.font(F.b).fontSize(9).fillColor(C.black).text(box.titulo, L + 12, y0 + 8, { width: W * 0.55 });
+      const dni = row.inquilino?.dni ? P.formatDocumento(row.inquilino.dni) : null;
+      doc.font(F.r).fontSize(8).fillColor(C.medium)
+        .text(`${box.subtitulo}${dni?.formatted ? ` - ${dni.label}: ${dni.formatted}` : ''}`, L + 12, y0 + 20, { width: W * 0.55 });
+      const estado = debe ? { label: 'DEBE', color: ROJO } : saldoAFavor ? { label: 'SALDO A FAVOR', color: AZUL } : null;
+      if (estado) doc.font(F.b).fontSize(7).fillColor(estado.color).text(estado.label, L + 12, y0 + 8, { width: W - 24, align: 'right' });
+      doc.font(F.b).fontSize(10).fillColor(box.cobrado > 0.005 ? C.black : ROJO)
+        .text(fmt(box.cobrado, currency), L + 12, y0 + 18, { width: W - 24, align: 'right' });
+      if (debe) doc.font(F.b).fontSize(8).fillColor(ROJO).text(`Debe ${fmt(box.debe, currency)}`, L + 12, y0 + 30, { width: W - 24, align: 'right' });
+      iy = y0 + headH;
+    } else {
+      doc.font(F.i).fontSize(8).fillColor(C.medium).text(`${box.titulo} (continúa)`, L + 12, y0 + 6, { width: W - 24 });
+      iy = y0 + 18;
     }
-    for (const g of sec.grupos) {
-      ensure(H.group + H.line * Math.min(g.lineas.length, 3) + (g.pie ? H.pie : 0));
-      doc.font(F.b).fontSize(9).fillColor(C.black).text(g.titulo, L + PAD + 6, state.y + 2);
-      rule(state.y + H.group - 2, L + PAD + 6, C.line, 0.4);
-      state.y += H.group;
-      for (const l of g.lineas) {
-        ensure(H.line);
-        doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(l.concepto, L + PAD + 18, state.y, { width: W - 200 });
-        amount(fmt(l.importe, currency), state.y, F.r, 8.5, C.dark);
-        state.y += H.line;
+    for (const it of tr.items) {
+      const right = (txt, font, size, color) => doc.font(font).fontSize(size).fillColor(color).text(txt, L + 24, iy, { width: W - 48, align: 'right' });
+      if (it.k === 'title') {
+        doc.font(F.b).fontSize(8).fillColor(C.black).text(it.text, L + 12, iy, { width: W - 24 });
+      } else if (it.k === 'empty') {
+        doc.font(F.i).fontSize(8).fillColor(C.medium).text(it.text, L + 24, iy, { width: W - 48 });
+      } else if (it.k === 'line') {
+        doc.font(F.r).fontSize(8).fillColor(it.color || C.medium).text(it.text, L + 24, iy, { width: W * 0.6 });
+        right(fmt(it.amount, currency), F.r, 8, it.color || C.dark);
+      } else if (it.k === 'sub') {
+        doc.font(F.r).fontSize(7.5).fillColor(C.muted).text(it.text, L + 36, iy, { width: W * 0.55 });
+        right(fmt(it.amount, currency), F.r, 7.5, C.muted);
+      } else if (it.k === 'total') {
+        doc.font(F.b).fontSize(8).fillColor(it.color || C.black).text(it.text, L + 24, iy + 2, { width: W * 0.6 });
+        doc.font(F.b).fontSize(8).fillColor(it.color || C.black).text(fmt(it.amount, currency), L + 24, iy + 2, { width: W - 48, align: 'right' });
       }
-      if (g.pie) {
-        ensure(H.pie);
-        rule(state.y + 1, R - 110, C.line, 0.4);
-        doc.font(F.b).fontSize(8.5).fillColor(C.red).text(g.pie.texto, L + PAD + 18, state.y + 4);
-        amount(fmt(g.pie.importe, currency), state.y + 4, F.b, 8.5, C.red);
-        state.y += H.pie;
-      }
-      state.y += H.gap;
+      iy += ITEM_H[it.k];
     }
-    if (sec.total) {
-      ensure(H.total + (sec.nota ? H.nota : 0));
-      rule(state.y + 2, L + PAD, C.dark, 0.7);
-      const col = sec.total.deuda ? C.red : C.black;
-      doc.font(F.b).fontSize(9.5).fillColor(col).text(sec.total.texto, L + PAD, state.y + 7);
-      amount(fmt(sec.total.importe, currency), state.y + 7, F.b, 9.5, col);
-      state.y += H.total;
-      if (sec.nota) {
-        doc.font(F.i).fontSize(8).fillColor(C.medium).text(`${sec.nota.texto} ${fmt(sec.nota.importe, currency)}`, L + PAD, state.y);
-        state.y += H.nota;
-      }
-    }
+    state.y = y0 + h;
   });
+  state.y += 8;
+};
 
-  if (box.honorarios) {
-    const h = box.honorarios;
-    ensure(H.secTitle + H.hon * (2 + h.gastosAMiCargo.length));
-    rule(state.y + 2, L, C.light, 0.5);
-    doc.font(F.b).fontSize(7.5).fillColor(C.dark).text('HONORARIOS', L + PAD, state.y + 9, { characterSpacing: 0.8 });
-    state.y += H.secTitle;
-    if (h.porcentaje > 0) {
-      doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(`Honorarios ${h.porcentaje}% sobre ${fmt(h.baseHonorarios, currency)}`, L + PAD + 6, state.y);
-      amount(fmt(h.montoAlquiler, currency), state.y, F.r, 8.5); state.y += H.hon;
-    }
-    for (const g of h.gastosAMiCargo) {
-      doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(g.concepto, L + PAD + 6, state.y);
-      amount(fmt(g.importe, currency), state.y, F.r, 8.5); state.y += H.hon;
-    }
-    doc.font(F.b).fontSize(8.5).fillColor(C.black).text('Total honorarios', L + PAD + 6, state.y);
-    amount(fmt(h.monto, currency), state.y, F.b, 8.5, C.black); state.y += H.hon;
-  }
-  state.y += 6;
-  closeSeg(state.y);
-  state.y += 12;
+/** Recorta un texto al ancho dado (con "…") en la fuente/tamaño actuales del doc. */
+const ajustar = (doc, txt, width) => {
+  let s = String(txt || '');
+  if (doc.widthOfString(s) <= width) return s;
+  while (s.length > 1 && doc.widthOfString(`${s}…`) > width) s = s.slice(0, -1);
+  return `${s.trimEnd()}…`;
 };
 
 const generateLiquidacionAllPDF = (rows) => {
@@ -200,80 +216,140 @@ const generateLiquidacionAllPDF = (rows) => {
     doc.on('end', () => resolve(Buffer.concat(buf)));
     doc.on('error', reject);
 
-    const state = { y: P.drawHeader(doc, emp) };
-    state.y = P.drawTitle(doc, state.y, 'Liquidación', `Pagos con fecha en ${periodo.label} · ${rows.length} contrato(s)`);
-    state.y = P.drawMetrics(doc, state.y, [
-      { label: 'Total cobrado', value: fmt(t.grandTotal, currency) },
-      { label: 'Alquileres cobrados', value: fmt(t.grandAlquilerCobrado, currency) },
-      { label: 'Total adeudado', value: fmt(t.grandAdeudado, currency) },
-    ]);
     const L = PAGE.margin;
-    const bottom = PAGE.height - PAGE.margin - 20;
-    const ensure = (h) => { if (state.y + h > bottom) { doc.addPage(); state.y = PAGE.margin; } };
-    const amountCol = (txt, yy) => doc.text(txt, L, yy, { width: W, align: 'right' });
+    const state = { y: P.drawHeader(doc, emp) };
+    state.y = P.drawTitle(doc, state.y, 'Liquidación General', periodo.label);
+    state.y = P.drawMetrics(doc, state.y, [
+      { label: 'Propiedades', value: String(rows.length) },
+      { label: 'Cobrado', value: fmt(t.grandTotal, currency) },
+      ...(t.grandAdeudado > 0.005 ? [{ label: 'Adeudado', value: fmt(t.grandAdeudado, currency) }] : []),
+    ]);
+    const ensure = (h) => { if (state.y + h > PAGE.height - PAGE.margin - 2) { doc.addPage(); state.y = PAGE.margin; } };
+    const amountAt = (txt, yy, x = L + 4, w = W - 8) => doc.text(txt, x, yy, { width: w, align: 'right' });
 
-    for (const row of rows) drawBoxPDF(doc, P, state, liquidacionBox(row), currency);
+    // ── Detalle por propiedad ──
+    ensure(80);
+    state.y = P.drawSection(doc, state.y, 'Detalle por Propiedad');
+    for (const row of rows) drawBoxPDF(doc, P, state, row, currency);
 
-    // Totales generales.
-    ensure(150);
-    state.y = P.drawSection(doc, state.y + 4, 'Totales del mes');
-    const bigRow = (label, value) => {
-      ensure(40);
-      P.fillR(doc, L, state.y, W, 22, C.black, 2);
-      doc.font(F.b).fontSize(11).fillColor(C.white).text(label, L + 10, state.y + 6);
-      doc.text(fmt(value, currency), L, state.y + 6, { width: W - 10, align: 'right' });
-      state.y += 26;
-      doc.font(F.i).fontSize(8).fillColor(C.dark).text(`Son: ${numeroATexto(value)}`, L + 4, state.y); state.y += 14;
+    // ── Totales: barras negras + "Son:" ──
+    const extras = totalsLines(t).filter(([k]) => k !== 'Saldo a favor generado');
+    const barH = 34;
+    const blockH = (barH + 4 + 11) * 2 + 8 + extras.length * 11
+      + (t.grandAdeudado > 0.005 ? 28 : 0) + (t.grandSaldoAFavorGenerado > 0.005 ? 28 : 0);
+    ensure(blockH + 6);
+    const bar = (label, value) => {
+      state.y += 4;
+      P.fillR(doc, L, state.y, W, barH, C.black, 0);
+      doc.font(F.b).fontSize(11).fillColor(C.white).text(label, L + 14, state.y + 10);
+      doc.text(fmt(value, currency), L + 14, state.y + 10, { width: W - 28, align: 'right' });
+      state.y += barH + 4;
+      doc.font(F.r).fontSize(8).fillColor(C.dark).text(`Son: ${numeroATexto(value)}`, L + 4, state.y, { width: W - 8 });
+      state.y += 11;
     };
-    bigRow('TOTAL COBRADO EN EL MES', t.grandTotal);
-    bigRow('TOTAL ALQUILERES COBRADOS', t.grandAlquilerCobrado);
-    for (const [k, v] of totalsLines(t)) {
-      doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(k, L + 4, state.y); amountCol(fmt(v, currency), state.y); state.y += 11;
+    const banda = (label, value, color, bg, border) => {
+      P.fillR(doc, L, state.y, W, 26, bg, 0);
+      P.strokeR(doc, L, state.y, W, 26, border, 0.5, 0);
+      doc.font(F.b).fontSize(9).fillColor(color).text(label, L + 14, state.y + 9);
+      doc.text(fmt(value, currency), L + 14, state.y + 9, { width: W - 28, align: 'right' });
+      state.y += 28;
+    };
+    bar('TOTAL ALQUILERES COBRADOS', t.grandAlquilerCobrado);
+    for (const [k, v] of extras) {
+      doc.font(F.r).fontSize(8).fillColor(C.medium).text(k, L + 4, state.y, { width: W * 0.6 });
+      doc.fillColor(C.dark); amountAt(fmt(v, currency), state.y);
+      state.y += 11;
     }
-    if (t.grandAdeudado > 0) {
-      doc.font(F.b).fontSize(9).fillColor(C.red).text(`Total adeudado (${t.conDeuda} contrato/s)`, L + 4, state.y + 2);
-      amountCol(fmt(t.grandAdeudado, currency), state.y + 2); state.y += 16;
-    }
+    bar('TOTAL COBRADO', t.grandTotal);
+    if (t.grandAdeudado > 0.005) banda(`TOTAL ADEUDADO (${t.conDeuda} contrato/s)`, t.grandAdeudado, ROJO, '#FFF0F0', '#FFCCCC');
+    if (t.grandSaldoAFavorGenerado > 0.005) banda('TOTAL SALDO A FAVOR', t.grandSaldoAFavorGenerado, AZUL, '#F0F8FF', '#A0D0FF');
+    state.y += 6;
 
+    // ── Honorarios (una sola vez) ──
     const hr = honorariosResumen(rows);
     if (hr) {
-      ensure(30 + 11 * hr.gastos.length);
-      state.y = P.drawSection(doc, state.y + 6, 'Honorarios totales');
-      if (hr.porcentaje > 0) { doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(`Honorarios alquiler (${hr.porcentaje}%)`, L + 4, state.y); amountCol(fmt(hr.montoAlquiler, currency), state.y); state.y += 11; }
-      for (const g of hr.gastos) { doc.text(g.concepto, L + 4, state.y); amountCol(fmt(g.importe, currency), state.y); state.y += 11; }
-      doc.font(F.b).text('TOTAL HONORARIOS', L + 4, state.y); amountCol(fmt(hr.total, currency), state.y); state.y += 16;
-      const b = emp.banco || {};
-      if (b.cbu || b.alias) {
-        const datos = [['Banco', b.nombre], ['Titular', b.titular], ['CUIT', b.cuit], ['Tipo', b.tipoCuenta], ['N° cuenta', b.numeroCuenta], ['CBU', b.cbu], ['Alias', b.alias]].filter(([, v]) => v);
-        ensure(14 + 11 * datos.length);
-        doc.font(F.b).fontSize(8).text('Datos para transferencia de honorarios', L + 4, state.y); state.y += 11;
-        for (const [k, v] of datos) { doc.font(F.r).fontSize(8.5).text(`${k}: ${v}`, L + 4, state.y); state.y += 11; }
+      const rowH = 13;
+      const honH = 12 + rowH * ((hr.porcentaje > 0 ? 1 : 0) + hr.gastos.length) + (hr.gastos.length ? 6 : 0) + 32;
+      ensure(honH + 14);
+      P.fillR(doc, L, state.y, W, honH, C.snow, 0);
+      P.strokeR(doc, L, state.y, W, honH, C.line, 0.5, 0);
+      let hy = state.y + 8;
+      doc.font(F.b).fontSize(9).fillColor(C.medium).text('HONORARIOS', L + 12, hy);
+      hy += 10;
+      if (hr.porcentaje > 0) {
+        doc.font(F.r).fontSize(9).fillColor(C.dark).text(`Honorarios alquiler (${hr.porcentaje}%)`, L + 12, hy);
+        doc.font(F.b).fontSize(9).fillColor(C.black); amountAt(fmt(hr.montoAlquiler, currency), hy, L + 12, W - 24);
+        hy += rowH;
       }
+      for (const g of hr.gastos) {
+        doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(`  ${g.concepto}`, L + 12, hy, { width: W * 0.65 });
+        doc.font(F.b).fontSize(8.5).fillColor(C.black); amountAt(fmt(g.importe, currency), hy, L + 12, W - 24);
+        hy += rowH;
+      }
+      if (hr.gastos.length) {
+        doc.strokeColor(C.line).lineWidth(0.4).moveTo(L + 12, hy).lineTo(L + W - 12, hy).stroke();
+        hy += 4;
+      }
+      doc.font(F.b).fontSize(10).fillColor(C.black).text('TOTAL HONORARIOS', L + 12, hy);
+      amountAt(fmt(hr.total, currency), hy, L + 12, W - 24);
+      hy += 12;
+      doc.font(F.r).fontSize(7.5).fillColor(C.dark).text(`Son: ${numeroATexto(hr.total)}`, L + 12, hy, { width: W - 24 });
+      state.y += honH + 14;
     }
 
-    // Pagos registrados: acá va la lista de pagos (no en los recuadros).
+    // ── Pagos registrados: tabla + resumen ──
     const pagos = todosLosPagos(rows);
     if (pagos.length) {
-      ensure(50);
-      state.y = P.drawSection(doc, state.y + 6, 'Pagos registrados');
-      const cols = [L + 4, L + 66, L + 216, L + W - 190];
-      const header = () => {
-        doc.font(F.b).fontSize(7.5).fillColor(C.medium);
-        ['FECHA', 'INQUILINO', 'PROPIEDAD', 'MEDIO'].forEach((h, i) => doc.text(h, cols[i], state.y));
-        doc.text('MONTO', L, state.y, { width: W, align: 'right' }); state.y += 12;
-      };
-      header();
-      for (const p of pagos) {
-        if (state.y + 12 > bottom) { doc.addPage(); state.y = PAGE.margin; header(); }
-        doc.font(F.r).fontSize(8).fillColor(C.dark);
-        doc.text(fmtDate(p.fecha), cols[0], state.y);
-        doc.text(p.inquilino || '', cols[1], state.y, { width: 145, lineBreak: false, ellipsis: true });
-        doc.text(p.propiedad || '', cols[2], state.y, { width: cols[3] - cols[2] - 8, lineBreak: false, ellipsis: true });
-        doc.text(metodo(p.metodo), cols[3], state.y);
-        amountCol(fmt(p.monto, currency), state.y); state.y += 12;
+      ensure(80);
+      state.y = P.drawSection(doc, state.y, 'Pagos Registrados');
+      const colWidths = [W * 0.14, W * 0.26, W * 0.26, W * 0.14, W * 0.20];
+      doc.font(F.r).fontSize(8);
+      const filas = pagos.map((p) => [
+        fmtDate(p.fecha),
+        ajustar(doc, p.inquilino || '-', colWidths[1] - 16),
+        ajustar(doc, p.propiedad || '-', colWidths[2] - 16),
+        metodo(p.metodo),
+        fmt(p.monto, currency),
+      ]);
+      state.y = P.drawTable(doc, state.y, ['Fecha', 'Inquilino', 'Propiedad', 'Medio', 'Monto'], filas, {
+        colWidths, fontSize: 8, headerFontSize: 7, colAligns: ['left', 'left', 'left', 'left', 'right'],
+      });
+      const resumen = [
+        ['Total Pagado:', t.grandTotal, C.black, true],
+        ...(t.grandAdeudado > 0.005 ? [['Total Pendiente:', t.grandAdeudado, ROJO, false]] : []),
+        ...(t.grandSaldoAFavorGenerado > 0.005 ? [['Saldo a Favor:', t.grandSaldoAFavorGenerado, AZUL, false]] : []),
+      ];
+      const sumH = 10 + resumen.length * 18;
+      ensure(sumH + 12);
+      state.y += 8;
+      P.fillR(doc, L, state.y, W, sumH, C.snow, 0);
+      P.strokeR(doc, L, state.y, W, sumH, C.line, 0.5, 0);
+      let sy = state.y + 8;
+      for (const [k, v, color, bold] of resumen) {
+        doc.font(bold ? F.b : F.r).fontSize(9).fillColor(color).text(k, L + 12, sy);
+        doc.font(F.b); amountAt(fmt(v, currency), sy, L + 12, W - 24);
+        sy += 18;
       }
-      doc.strokeColor(C.line).lineWidth(0.5).moveTo(L, state.y + 1).lineTo(L + W, state.y + 1).stroke();
-      doc.font(F.b).fontSize(8.5).fillColor(C.black).text('Total pagado', L + 4, state.y + 5); amountCol(fmt(t.grandTotal, currency), state.y + 5);
+      state.y += sumH + 10;
+    }
+
+    // ── Datos para transferencia de honorarios: al final, en su recuadro ──
+    const b = emp.banco || {};
+    if (b.cbu || b.alias) {
+      const datos = [['Banco', b.nombre], ['Titular', b.titular], ['CUIT', b.cuit], ['Tipo Cuenta', b.tipoCuenta],
+        ['N° Cuenta', b.numeroCuenta], ['CBU', b.cbu], ['Alias', b.alias]].filter(([, v]) => v);
+      const bankH = datos.length * 16 + 12;
+      ensure(bankH + 40);
+      state.y = P.drawSection(doc, state.y + 8, 'Datos para Transferencia de Honorarios');
+      P.fillR(doc, L, state.y, W, bankH, C.snow);
+      P.strokeR(doc, L, state.y, W, bankH, C.line, 0.5);
+      let by = state.y + 8;
+      for (const [k, v] of datos) {
+        doc.font(F.r).fontSize(8).fillColor(C.dark).text(`${k}:`, L + 12, by);
+        doc.font(F.b).fontSize(8).fillColor(C.black).text(v, L + 100, by);
+        by += 16;
+      }
+      state.y += bankH + 10;
     }
 
     const range = doc.bufferedPageRange();

@@ -1276,5 +1276,5 @@ module.exports = {
   generateImpuestosPDF, generateVencimientosPDF, generateGastosAlquilerPDF,
   formatCurrency: fmt, formatDate: fmtDate, COLORS: C,
   // Para otros templates con el mismo estilo (liquidacionTemplates.js).
-  _pdf: { C, PAGE, W, F, fmt, fmtDate, drawHeader, drawFooter, drawTitle, drawMetrics, drawSection, fillR, strokeR },
+  _pdf: { C, PAGE, W, F, fmt, fmtDate, drawHeader, drawFooter, drawTitle, drawMetrics, drawSection, drawTable, fillR, strokeR, formatDocumento },
 };
