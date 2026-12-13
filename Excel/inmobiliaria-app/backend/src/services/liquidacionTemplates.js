@@ -3,15 +3,15 @@
 /**
  * Salidas de la Liquidación por fecha de pago: PDF, Word, HTML y Excel.
  *
- * Todas dibujan el MISMO recuadro por contrato (`liquidacionBox`) y los mismos totales
- * (`computeGrandTotalsPorFecha`): no hay cálculo propio en ningún formato.
+ * Word, HTML y Excel dibujan el MISMO recuadro por contrato (`liquidacionBox`); todas usan los
+ * mismos totales (`computeGrandTotalsPorFecha`). El PDF arma su recuadro con el formato de
+ * noviembre a partir de la misma fila (ver la sección PDF). Ningún formato recalcula importes.
  *
  * Diseño Word/HTML (usuario, 2026-12-04): cada contrato es un recuadro con borde, encabezado
  * (dirección e inquilino; cobrado y deuda a la derecha), secciones "Pagos de <mes>" y "Deudas"
  * con los importes en columna y totales con raya. La lista de pagos (fecha / medio / monto) NO va
  * en el recuadro: va abajo, en "Pagos registrados".
- * El PDF volvió al diseño de la Liquidación General de noviembre-2026 (usuario, 2026-12-13): ver
- * la sección PDF.
+ * El PDF es igual a la Liquidación General de noviembre-2026 (usuario, 2026-12-13).
  */
 
 const PDFDocument = require('pdfkit');
@@ -72,136 +72,107 @@ const totalsLines = (t) => [
 // PDF
 // ============================================================================
 //
-// Diseño (usuario, 2026-12-13): el de la Liquidación General de noviembre-2026. Un recuadro
-// claro por contrato con los renglones ("Alquiler <mes> (Mes N)", servicios, punitorios),
-// barras negras de totales, honorarios UNA sola vez (no dentro del recuadro), "Pagos
-// registrados" en tabla con su resumen y los datos bancarios al final, en su propio recuadro.
-// Sólo presentación: todos los importes salen de liquidacionBox / computeGrandTotalsPorFecha.
+// Diseño (usuario, 2026-12-13): IGUAL a la Liquidación General de noviembre-2026 (el
+// generateLiquidacionAllPDF de pdfTemplates.js en 191b6aa^), elegido entre tres muestras.
+// Lo único nuevo es el renglón "Alquiler <mes> (Mes N)". Por contrato: estado (PAGO PARCIAL /
+// SIN ABONAR / SALDO A FAVOR), "Deudas Acumuladas" de meses anteriores, "Liquidación Actual",
+// "TOTAL SIN ABONAR" y "Cobrado de deudas anteriores" en azul. Después: barras negras de
+// totales, honorarios una sola vez, "Pagos registrados" (fecha / inquilino / medio / monto) y
+// los datos bancarios al final, en su propio recuadro.
+// Sólo presentación: los importes salen de la fila (porMes, deudas) y de computeGrandTotalsPorFecha;
+// las únicas sumas de acá son subtotales para mostrar (pagado + debe del mes, Σ deudas viejas,
+// Σ cobrado de meses anteriores).
 
 const AZUL = '#0066CC';
 const ROJO = '#CC0000';
+const r2 = (n) => Math.round(n * 100) / 100;
 
-/** "Alquiler" → "Alquiler Diciembre 2026 (Mes 3)"; conserva el sufijo ("(ajuste 6,72%)"). */
+/** "Alquiler" → "Alquiler Noviembre 2026 (Mes 10)"; conserva el sufijo ("(ajuste 6,72%)"). */
 const alquilerConPeriodo = (concepto, mes) => {
   if (!mes || !/^Alquiler\b/.test(concepto || '')) return concepto;
   return `Alquiler ${mes.periodLabel}${mes.mesContrato ? ` (Mes ${mes.mesContrato})` : ''}${concepto.slice('Alquiler'.length)}`;
 };
 
-/** Renglones del recuadro de un contrato, en el orden de noviembre. */
-const boxItemsPDF = (row, box) => {
-  const items = [];
-  const pagos = box.secciones.find((s) => !s.total?.deuda);
-  const deudas = box.secciones.find((s) => s.total?.deuda);
+const ITEM_H = { title: 15, line: 15, total: 20, sinAbonar: 18, blueTitle: 23, blueTotal: 18 };
 
-  if (deudas) {
-    items.push({ k: 'title', text: 'Deudas acumuladas' });
-    for (const g of deudas.grupos) {
-      items.push({ k: 'line', text: `Período ${g.titulo}`, amount: g.pie?.importe, color: ROJO });
-      for (const l of g.lineas) items.push({ k: 'sub', text: l.concepto, amount: l.importe });
-    }
-    items.push({ k: 'total', text: 'Total deuda', amount: deudas.total.importe, color: ROJO });
+/** Encabezado y renglones del recuadro de un contrato, como en noviembre. */
+const tarjetaNoviembre = (row, P, currency) => {
+  const { C } = P;
+  const { mes: cm, anio: cy } = row.periodo;
+  const isCur = (x) => x.periodMonth === cm && x.periodYear === cy;
+  const curPaid = row.porMes.find(isCur);
+  const otherPaid = row.porMes.filter((m) => !isCur(m));
+  const curDebt = row.deudas.find(isCur);
+  const oldDebts = row.deudas.filter((d) => !isCur(d));
+
+  let status = null;
+  if ((row.saldoAFavorGenerado || 0) > 0.005) status = { label: 'SALDO A FAVOR', color: AZUL, border: '#A0D0FF' };
+  else if (curDebt && curPaid) status = { label: 'PAGO PARCIAL', color: C.amber, border: '#FFE0A0' };
+  else if (curDebt) status = { label: 'SIN ABONAR', color: ROJO, border: '#FFCCCC' };
+  let amountTxt; let amountRed = false;
+  if (status?.label === 'PAGO PARCIAL') amountTxt = `${fmt(curPaid.subtotal, currency)} / ${fmt(r2(curPaid.subtotal + curDebt.debe), currency)}`;
+  else if (status?.label === 'SIN ABONAR') { amountTxt = fmt(curDebt.debe, currency); amountRed = true; } else amountTxt = fmt(curPaid ? r2(curPaid.subtotal + (row.saldoAFavorGenerado || 0)) : row.totalCobrado, currency);
+
+  const items = [];
+  if (oldDebts.length) {
+    items.push({ k: 'title', text: 'Deudas Acumuladas' });
+    for (const d of oldDebts) items.push({ k: 'line', text: `Período ${d.periodLabel}`, amount: d.debe, dark: true });
+    items.push({ k: 'total', text: 'Total Deuda', amount: r2(oldDebts.reduce((s, d) => s + d.debe, 0)) });
+    items.push({ k: 'title', text: 'Liquidación Actual' });
   }
-  if (pagos) {
-    if (deudas) items.push({ k: 'title', text: pagos.titulo });
-    if (pagos.vacio) items.push({ k: 'empty', text: pagos.vacio });
-    // Cada mes de origen empieza con su "Alquiler <mes> (Mes N)"; entre meses, un respiro.
-    pagos.grupos.forEach((g, i) => {
-      const mes = row.porMes?.[i];
-      if (i > 0) items.push({ k: 'gap' });
-      for (const l of g.lineas) {
-        items.push({ k: 'line', text: l.tipo === 'ALQUILER' ? alquilerConPeriodo(l.concepto, mes) : l.concepto, amount: l.importe });
-      }
-    });
-    if (pagos.nota) items.push({ k: 'line', text: 'Saldo a favor generado', amount: pagos.nota.importe, color: AZUL });
+  if (curPaid) {
+    for (const l of curPaid.renglones) items.push({ k: 'line', text: l.tipo === 'ALQUILER' ? alquilerConPeriodo(l.concepto, curPaid) : l.concepto, amount: l.importe });
   }
-  return items;
+  if (oldDebts.length && curDebt) items.push({ k: 'sinAbonar', text: 'TOTAL SIN ABONAR (deudas + mes actual)', amount: row.totalAdeudado });
+  if (otherPaid.length) {
+    items.push({ k: 'blueTitle', text: `Cobrado de deudas anteriores (en ${row.periodo.label})` });
+    for (const m of otherPaid) items.push({ k: 'line', text: `Período ${m.periodLabel}`, amount: m.subtotal, dark: true });
+    items.push({ k: 'blueTotal', text: 'Total cobrado períodos ant.', amount: r2(otherPaid.reduce((s, m) => s + m.subtotal, 0)) });
+  }
+  return { status, amountTxt, amountRed, items };
 };
 
-const ITEM_H = { title: 15, gap: 5, line: 15, sub: 12, total: 18, empty: 15 };
-
-/**
- * Recuadro de un contrato (estilo noviembre). Si no entra en lo que queda de la página empieza en
- * una nueva; si es más alto que una página entera se corta y sigue con "(continúa)".
- */
 const drawBoxPDF = (doc, P, state, row, currency) => {
   const { C, PAGE, W, F } = P;
   const L = PAGE.margin;
-  const box = liquidacionBox(row);
-  const items = boxItemsPDF(row, box);
-  const bottom = PAGE.height - PAGE.margin - 20;
-  const debe = box.debe > 0.005;
-  const saldoAFavor = (row.saldoAFavorGenerado || 0) > 0.005;
-  const headH = debe ? 44 : 34;
-  const borderColor = debe ? '#FFCCCC' : saldoAFavor ? '#A0D0FF' : C.line;
-  const itemsH = items.reduce((s, it) => s + ITEM_H[it.k], 0);
-  const totalH = headH + itemsH + 6;
+  const c = tarjetaNoviembre(row, P, currency);
+  const h = 34 + c.items.reduce((s, it) => s + ITEM_H[it.k], 0) + 6;
+  if (state.y + h + 8 > PAGE.height - PAGE.margin - 2) { doc.addPage(); state.y = PAGE.margin; }
+  const y = state.y;
+  P.fillR(doc, L, y, W, h, C.snow, 0);
+  P.strokeR(doc, L, y, W, h, c.status?.border || C.line, 0.5, 0);
 
-  if (state.y + Math.min(totalH, bottom - PAGE.margin) > bottom) { doc.addPage(); state.y = PAGE.margin; }
+  const addr = [row.propiedad?.direccion, row.propiedad?.piso ? `Piso ${row.propiedad.piso}` : null, row.propiedad?.depto].filter(Boolean).join(', ');
+  doc.font(F.b).fontSize(9).fillColor(C.black).text(addr, L + 12, y + 8, { width: W * 0.55 });
+  const dni = row.inquilino?.dni ? P.formatDocumento(row.inquilino.dni) : null;
+  doc.font(F.r).fontSize(8).fillColor(C.medium)
+    .text(`${row.inquilino?.nombre || ''}${dni?.formatted ? ` - ${dni.label}: ${dni.formatted}` : ''}`, L + 12, y + 20, { width: W * 0.55 });
+  if (c.status) doc.font(F.b).fontSize(7).fillColor(c.status.color).text(c.status.label, L + 12, y + 8, { width: W - 24, align: 'right' });
+  doc.font(F.b).fontSize(10).fillColor(c.amountRed ? ROJO : C.black).text(c.amountTxt, L + 12, y + 18, { width: W - 24, align: 'right' });
 
-  // Partir los renglones en tramos por página (el fondo del recuadro va antes que el texto).
-  const tramos = [];
-  let cur = { top: state.y, head: true, items: [], h: headH };
-  for (const it of items) {
-    if (cur.top + cur.h + ITEM_H[it.k] + 6 > bottom) {
-      tramos.push(cur);
-      cur = { top: PAGE.margin, head: false, items: [], h: 18 };
+  let iy = y + 34;
+  const right = (txt, font, color) => doc.font(font).fontSize(8).fillColor(color).text(txt, L + 24, iy, { width: W - 48, align: 'right' });
+  for (const it of c.items) {
+    if (it.k === 'title') {
+      doc.font(F.b).fontSize(8).fillColor(C.black).text(it.text, L + 12, iy);
+    } else if (it.k === 'line') {
+      doc.font(F.r).fontSize(8).fillColor(it.dark ? C.dark : C.medium).text(it.text, L + 24, iy, { width: W * 0.55 });
+      right(fmt(it.amount, currency), F.r, C.dark);
+    } else if (it.k === 'total') {
+      doc.font(F.b).fontSize(8).fillColor(C.black).text(it.text, L + 24, iy);
+      right(fmt(it.amount, currency), F.b, C.black);
+    } else if (it.k === 'sinAbonar') {
+      doc.font(F.b).fontSize(8).fillColor(ROJO).text(it.text, L + 12, iy + 3, { width: W * 0.6 });
+      doc.text(fmt(it.amount, currency), L + 12, iy + 3, { width: W - 24, align: 'right' });
+    } else if (it.k === 'blueTitle') {
+      doc.font(F.b).fontSize(8).fillColor(AZUL).text(it.text, L + 12, iy + 4, { width: W - 24 });
+    } else if (it.k === 'blueTotal') {
+      doc.font(F.b).fontSize(8).fillColor(AZUL).text(it.text, L + 24, iy);
+      right(fmt(it.amount, currency), F.b, AZUL);
     }
-    cur.items.push(it);
-    cur.h += ITEM_H[it.k];
+    iy += ITEM_H[it.k];
   }
-  tramos.push(cur);
-
-  tramos.forEach((tr, ti) => {
-    if (ti > 0) { doc.addPage(); }
-    const y0 = tr.top;
-    const h = tr.h + 6;
-    P.fillR(doc, L, y0, W, h, C.snow, 0);
-    P.strokeR(doc, L, y0, W, h, borderColor, 0.5, 0);
-    let iy;
-    if (tr.head) {
-      doc.font(F.b).fontSize(9).fillColor(C.black).text(box.titulo, L + 12, y0 + 8, { width: W * 0.55 });
-      const dni = row.inquilino?.dni ? P.formatDocumento(row.inquilino.dni) : null;
-      doc.font(F.r).fontSize(8).fillColor(C.medium)
-        .text(`${box.subtitulo}${dni?.formatted ? ` - ${dni.label}: ${dni.formatted}` : ''}`, L + 12, y0 + 20, { width: W * 0.55 });
-      const estado = debe ? { label: 'DEBE', color: ROJO } : saldoAFavor ? { label: 'SALDO A FAVOR', color: AZUL } : null;
-      if (estado) doc.font(F.b).fontSize(7).fillColor(estado.color).text(estado.label, L + 12, y0 + 8, { width: W - 24, align: 'right' });
-      doc.font(F.b).fontSize(10).fillColor(box.cobrado > 0.005 ? C.black : ROJO)
-        .text(fmt(box.cobrado, currency), L + 12, y0 + 18, { width: W - 24, align: 'right' });
-      if (debe) doc.font(F.b).fontSize(8).fillColor(ROJO).text(`Debe ${fmt(box.debe, currency)}`, L + 12, y0 + 30, { width: W - 24, align: 'right' });
-      iy = y0 + headH;
-    } else {
-      doc.font(F.i).fontSize(8).fillColor(C.medium).text(`${box.titulo} (continúa)`, L + 12, y0 + 6, { width: W - 24 });
-      iy = y0 + 18;
-    }
-    for (const it of tr.items) {
-      const right = (txt, font, size, color) => doc.font(font).fontSize(size).fillColor(color).text(txt, L + 24, iy, { width: W - 48, align: 'right' });
-      if (it.k === 'title') {
-        doc.font(F.b).fontSize(8).fillColor(C.black).text(it.text, L + 12, iy, { width: W - 24 });
-      } else if (it.k === 'empty') {
-        doc.font(F.i).fontSize(8).fillColor(C.medium).text(it.text, L + 24, iy, { width: W - 48 });
-      } else if (it.k === 'line') {
-        doc.font(F.r).fontSize(8).fillColor(it.color || C.medium).text(it.text, L + 24, iy, { width: W * 0.6 });
-        right(fmt(it.amount, currency), F.r, 8, it.color || C.dark);
-      } else if (it.k === 'sub') {
-        doc.font(F.r).fontSize(7.5).fillColor(C.muted).text(it.text, L + 36, iy, { width: W * 0.55 });
-        right(fmt(it.amount, currency), F.r, 7.5, C.muted);
-      } else if (it.k === 'total') {
-        doc.font(F.b).fontSize(8).fillColor(it.color || C.black).text(it.text, L + 24, iy + 2, { width: W * 0.6 });
-        doc.font(F.b).fontSize(8).fillColor(it.color || C.black).text(fmt(it.amount, currency), L + 24, iy + 2, { width: W - 48, align: 'right' });
-      }
-      iy += ITEM_H[it.k];
-    }
-    state.y = y0 + h;
-  });
-  state.y += 8;
-};
-
-/** Recorta un texto al ancho dado (con "…") en la fuente/tamaño actuales del doc. */
-const ajustar = (doc, txt, width) => {
-  let s = String(txt || '');
-  if (doc.widthOfString(s) <= width) return s;
-  while (s.length > 1 && doc.widthOfString(`${s}…`) > width) s = s.slice(0, -1);
-  return `${s.trimEnd()}…`;
+  state.y = y + h + 8;
 };
 
 const generateLiquidacionAllPDF = (rows) => {
@@ -218,58 +189,53 @@ const generateLiquidacionAllPDF = (rows) => {
 
     const L = PAGE.margin;
     const state = { y: P.drawHeader(doc, emp) };
+    const ensure = (h) => { if (state.y + h > PAGE.height - PAGE.margin - 2) { doc.addPage(); state.y = PAGE.margin; } };
+    const amountAt = (txt, yy) => doc.text(txt, L + 12, yy, { width: W - 24, align: 'right' });
+
     state.y = P.drawTitle(doc, state.y, 'Liquidación General', periodo.label);
     state.y = P.drawMetrics(doc, state.y, [
       { label: 'Propiedades', value: String(rows.length) },
       { label: 'Cobrado', value: fmt(t.grandTotal, currency) },
-      ...(t.grandAdeudado > 0.005 ? [{ label: 'Adeudado', value: fmt(t.grandAdeudado, currency) }] : []),
     ]);
-    const ensure = (h) => { if (state.y + h > PAGE.height - PAGE.margin - 2) { doc.addPage(); state.y = PAGE.margin; } };
-    const amountAt = (txt, yy, x = L + 4, w = W - 8) => doc.text(txt, x, yy, { width: w, align: 'right' });
 
     // ── Detalle por propiedad ──
-    ensure(80);
     state.y = P.drawSection(doc, state.y, 'Detalle por Propiedad');
     for (const row of rows) drawBoxPDF(doc, P, state, row, currency);
 
-    // ── Totales: barras negras + "Son:" ──
-    const extras = totalsLines(t).filter(([k]) => k !== 'Saldo a favor generado');
-    const barH = 34;
-    const blockH = (barH + 4 + 11) * 2 + 8 + extras.length * 11
-      + (t.grandAdeudado > 0.005 ? 28 : 0) + (t.grandSaldoAFavorGenerado > 0.005 ? 28 : 0);
-    ensure(blockH + 6);
+    // ── Totales ──
+    const punitorios = t.grandPunitoriosCobrado > 0.005;
+    ensure(34 * 2 + 30 + (punitorios ? 13 : 0) + 60);
     const bar = (label, value) => {
       state.y += 4;
-      P.fillR(doc, L, state.y, W, barH, C.black, 0);
+      P.fillR(doc, L, state.y, W, 34, C.black, 0);
       doc.font(F.b).fontSize(11).fillColor(C.white).text(label, L + 14, state.y + 10);
       doc.text(fmt(value, currency), L + 14, state.y + 10, { width: W - 28, align: 'right' });
-      state.y += barH + 4;
+      state.y += 38;
       doc.font(F.r).fontSize(8).fillColor(C.dark).text(`Son: ${numeroATexto(value)}`, L + 4, state.y, { width: W - 8 });
       state.y += 11;
     };
     const banda = (label, value, color, bg, border) => {
       P.fillR(doc, L, state.y, W, 26, bg, 0);
       P.strokeR(doc, L, state.y, W, 26, border, 0.5, 0);
-      doc.font(F.b).fontSize(9).fillColor(color).text(label, L + 14, state.y + 9);
-      doc.text(fmt(value, currency), L + 14, state.y + 9, { width: W - 28, align: 'right' });
+      doc.font(F.b).fontSize(9).fillColor(color).text(label, L + 14, state.y + 7);
+      doc.text(fmt(value, currency), L + 14, state.y + 7, { width: W - 28, align: 'right' });
       state.y += 28;
     };
     bar('TOTAL ALQUILERES COBRADOS', t.grandAlquilerCobrado);
-    for (const [k, v] of extras) {
-      doc.font(F.r).fontSize(8).fillColor(C.medium).text(k, L + 4, state.y, { width: W * 0.6 });
-      doc.fillColor(C.dark); amountAt(fmt(v, currency), state.y);
+    if (punitorios) {
+      doc.font(F.r).fontSize(8).fillColor(C.medium).text('Punitorios cobrados', L + 4, state.y, { width: W * 0.6 });
+      doc.fillColor(C.dark).text(fmt(t.grandPunitoriosCobrado, currency), L + 4, state.y, { width: W - 8, align: 'right' });
       state.y += 11;
     }
     bar('TOTAL COBRADO', t.grandTotal);
-    if (t.grandAdeudado > 0.005) banda(`TOTAL ADEUDADO (${t.conDeuda} contrato/s)`, t.grandAdeudado, ROJO, '#FFF0F0', '#FFCCCC');
+    if (t.grandAdeudado > 0.005) banda('TOTAL PENDIENTE', t.grandAdeudado, ROJO, '#FFF0F0', '#FFCCCC');
     if (t.grandSaldoAFavorGenerado > 0.005) banda('TOTAL SALDO A FAVOR', t.grandSaldoAFavorGenerado, AZUL, '#F0F8FF', '#A0D0FF');
     state.y += 6;
 
     // ── Honorarios (una sola vez) ──
     const hr = honorariosResumen(rows);
     if (hr) {
-      const rowH = 13;
-      const honH = 12 + rowH * ((hr.porcentaje > 0 ? 1 : 0) + hr.gastos.length) + (hr.gastos.length ? 6 : 0) + 32;
+      const honH = 12 + 13 * ((hr.porcentaje > 0 ? 1 : 0) + hr.gastos.length) + (hr.gastos.length ? 6 : 0) + 26;
       ensure(honH + 14);
       P.fillR(doc, L, state.y, W, honH, C.snow, 0);
       P.strokeR(doc, L, state.y, W, honH, C.line, 0.5, 0);
@@ -278,42 +244,33 @@ const generateLiquidacionAllPDF = (rows) => {
       hy += 10;
       if (hr.porcentaje > 0) {
         doc.font(F.r).fontSize(9).fillColor(C.dark).text(`Honorarios alquiler (${hr.porcentaje}%)`, L + 12, hy);
-        doc.font(F.b).fontSize(9).fillColor(C.black); amountAt(fmt(hr.montoAlquiler, currency), hy, L + 12, W - 24);
-        hy += rowH;
+        doc.font(F.b).fontSize(9).fillColor(C.black); amountAt(fmt(hr.montoAlquiler, currency), hy);
+        hy += 13;
       }
       for (const g of hr.gastos) {
         doc.font(F.r).fontSize(8.5).fillColor(C.dark).text(`  ${g.concepto}`, L + 12, hy, { width: W * 0.65 });
-        doc.font(F.b).fontSize(8.5).fillColor(C.black); amountAt(fmt(g.importe, currency), hy, L + 12, W - 24);
-        hy += rowH;
+        doc.font(F.b).fontSize(8.5).fillColor(C.black); amountAt(fmt(g.importe, currency), hy);
+        hy += 13;
       }
       if (hr.gastos.length) {
         doc.strokeColor(C.line).lineWidth(0.4).moveTo(L + 12, hy).lineTo(L + W - 12, hy).stroke();
         hy += 4;
       }
       doc.font(F.b).fontSize(10).fillColor(C.black).text('TOTAL HONORARIOS', L + 12, hy);
-      amountAt(fmt(hr.total, currency), hy, L + 12, W - 24);
+      amountAt(fmt(hr.total, currency), hy);
       hy += 12;
       doc.font(F.r).fontSize(7.5).fillColor(C.dark).text(`Son: ${numeroATexto(hr.total)}`, L + 12, hy, { width: W - 24 });
-      state.y += honH + 14;
+      state.y += honH + 6;
     }
 
-    // ── Pagos registrados: tabla + resumen ──
+    // ── Pagos registrados ──
     const pagos = todosLosPagos(rows);
     if (pagos.length) {
       ensure(80);
       state.y = P.drawSection(doc, state.y, 'Pagos Registrados');
-      const colWidths = [W * 0.14, W * 0.26, W * 0.26, W * 0.14, W * 0.20];
-      doc.font(F.r).fontSize(8);
-      const filas = pagos.map((p) => [
-        fmtDate(p.fecha),
-        ajustar(doc, p.inquilino || '-', colWidths[1] - 16),
-        ajustar(doc, p.propiedad || '-', colWidths[2] - 16),
-        metodo(p.metodo),
-        fmt(p.monto, currency),
-      ]);
-      state.y = P.drawTable(doc, state.y, ['Fecha', 'Inquilino', 'Propiedad', 'Medio', 'Monto'], filas, {
-        colWidths, fontSize: 8, headerFontSize: 7, colAligns: ['left', 'left', 'left', 'left', 'right'],
-      });
+      state.y = P.drawTable(doc, state.y, ['Fecha', 'Inquilino', 'Medio', 'Monto'],
+        pagos.map((p) => [fmtDate(p.fecha), p.inquilino || '-', metodo(p.metodo), fmt(p.monto, currency)]),
+        { colWidths: [W * 0.18, W * 0.34, W * 0.2, W * 0.28], fontSize: 8, headerFontSize: 7, colAligns: ['left', 'left', 'left', 'right'] });
       const resumen = [
         ['Total Pagado:', t.grandTotal, C.black, true],
         ...(t.grandAdeudado > 0.005 ? [['Total Pendiente:', t.grandAdeudado, ROJO, false]] : []),
@@ -327,7 +284,7 @@ const generateLiquidacionAllPDF = (rows) => {
       let sy = state.y + 8;
       for (const [k, v, color, bold] of resumen) {
         doc.font(bold ? F.b : F.r).fontSize(9).fillColor(color).text(k, L + 12, sy);
-        doc.font(F.b); amountAt(fmt(v, currency), sy, L + 12, W - 24);
+        doc.font(F.b); amountAt(fmt(v, currency), sy);
         sy += 18;
       }
       state.y += sumH + 10;
@@ -336,11 +293,11 @@ const generateLiquidacionAllPDF = (rows) => {
     // ── Datos para transferencia de honorarios: al final, en su recuadro ──
     const b = emp.banco || {};
     if (b.cbu || b.alias) {
+      ensure(120);
+      state.y = P.drawSection(doc, state.y + 8, 'Datos para Transferencia de Honorarios');
       const datos = [['Banco', b.nombre], ['Titular', b.titular], ['CUIT', b.cuit], ['Tipo Cuenta', b.tipoCuenta],
         ['N° Cuenta', b.numeroCuenta], ['CBU', b.cbu], ['Alias', b.alias]].filter(([, v]) => v);
       const bankH = datos.length * 16 + 12;
-      ensure(bankH + 40);
-      state.y = P.drawSection(doc, state.y + 8, 'Datos para Transferencia de Honorarios');
       P.fillR(doc, L, state.y, W, bankH, C.snow);
       P.strokeR(doc, L, state.y, W, bankH, C.line, 0.5);
       let by = state.y + 8;
