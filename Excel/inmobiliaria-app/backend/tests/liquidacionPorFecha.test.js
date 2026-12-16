@@ -208,3 +208,21 @@ describe('Totales y vista', () => {
     assert.deepEqual(k2, ['contrato', 'sinCobros', 'seccion', 'mes', 'renglon', 'debe', 'total']);
   });
 });
+
+describe('mesLiquidacion: el pago adelantado va al mes que paga', () => {
+  const { mesLiquidacion } = require('../src/services/liquidacionPorFecha');
+  const en = (y, m, d) => new Date(y, m - 1, d, 12);
+  test('adelanto: el 30/11 paga diciembre → diciembre', () => {
+    assert.deepStrictEqual(mesLiquidacion(en(2026, 11, 30), 12, 2026), { month: 12, year: 2026 });
+  });
+  test('mismo mes → ese mes', () => {
+    assert.deepStrictEqual(mesLiquidacion(en(2026, 12, 5), 12, 2026), { month: 12, year: 2026 });
+  });
+  test('atraso: el 15/11 paga octubre → noviembre', () => {
+    assert.deepStrictEqual(mesLiquidacion(en(2026, 11, 15), 10, 2026), { month: 11, year: 2026 });
+  });
+  test('cruce de año: el 30/12/2026 paga enero 2027 → enero 2027; el 5/1/2027 paga diciembre → enero 2027', () => {
+    assert.deepStrictEqual(mesLiquidacion(en(2026, 12, 30), 1, 2027), { month: 1, year: 2027 });
+    assert.deepStrictEqual(mesLiquidacion(en(2027, 1, 5), 12, 2026), { month: 1, year: 2027 });
+  });
+});

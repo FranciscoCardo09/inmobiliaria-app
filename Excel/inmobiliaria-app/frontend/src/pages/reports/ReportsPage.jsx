@@ -300,7 +300,7 @@ function LiquidacionTab({ groupId }) {
     <div className="space-y-4">
       <Card title="Liquidación Mensual">
         <p className="text-xs text-base-content/60 -mt-1">
-          Muestra los pagos con <strong>fecha</strong> en el mes elegido (lo mismo que la pestaña Pagos), agrupados por el mes al que corresponden, y todo lo que cada inquilino sigue debiendo.
+          Muestra los pagos con <strong>fecha</strong> en el mes elegido, más los que se pagaron por adelantado para ese mes, agrupados por el mes al que corresponden, y todo lo que cada inquilino sigue debiendo. Un pago adelantado de un mes futuro sale en la Liquidación de ese mes.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 mt-2">
           <div>

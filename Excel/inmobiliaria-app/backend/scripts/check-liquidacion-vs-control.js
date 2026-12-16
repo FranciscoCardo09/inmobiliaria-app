@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Auditoría de la Liquidación por fecha de pago contra Control Mensual y la pestaña Pagos.
+ * Auditoría de la Liquidación por fecha de pago contra Control Mensual y los recibos.
  *
  * Para cada grupo y cada mes con recibos:
- *   1. total del reporte = Σ recibos con fecha en el mes (= pestaña Pagos);
+ *   1. total del reporte = Σ recibos que van a ese mes según `mesLiquidacion` (los adelantos,
+ *      en el mes que pagan; calculado aparte, sin la consulta del reporte);
  *   2. en cada contrato, los renglones de cada mes suman lo cobrado y los de cada deuda su Debe;
  *   3. Σ de todos los meses = Σ de todos los recibos (ningún peso en dos meses).
  * Y para el mes actual: cada deuda del reporte tiene el mismo "Debe" que Control Mensual.
@@ -26,7 +27,7 @@ if (process.env.TZ !== 'UTC') {
 }
 
 const prisma = require('../src/lib/prisma');
-const { getLiquidacionPorFecha, getPagosDelMes, computeGrandTotalsPorFecha } = require('../src/services/liquidacionPorFecha');
+const { getLiquidacionPorFecha, mesLiquidacion, computeGrandTotalsPorFecha } = require('../src/services/liquidacionPorFecha');
 const { getOrCreateMonthlyRecords } = require('../src/services/monthlyRecordService');
 const { getTodayLocalString } = require('../src/utils/dateUtils');
 
@@ -37,17 +38,25 @@ const r2 = (n) => Math.round(n * 100) / 100;
   const groups = await prisma.group.findMany({ select: { id: true, name: true } });
   const [ty, tm] = getTodayLocalString().split('-').map(Number);
   for (const g of groups) {
-    const range = await prisma.paymentTransaction.aggregate({ where: { groupId: g.id }, _min: { paymentDate: true }, _max: { paymentDate: true }, _sum: { amount: true } });
-    if (!range._min.paymentDate) continue;
-    const from = new Date(range._min.paymentDate); const to = new Date(range._max.paymentDate);
+    const recibos = await prisma.paymentTransaction.findMany({
+      where: { groupId: g.id },
+      select: { amount: true, paymentDate: true, monthlyRecord: { select: { periodMonth: true, periodYear: true } } },
+    });
+    if (!recibos.length) continue;
+    const porMes = new Map();
+    for (const t of recibos) {
+      const m = mesLiquidacion(t.paymentDate, t.monthlyRecord.periodMonth, t.monthlyRecord.periodYear);
+      const k = m.year * 12 + m.month - 1;
+      porMes.set(k, (porMes.get(k) || 0) + t.amount);
+    }
+    const sumRecibos = r2(recibos.reduce((s, t) => s + t.amount, 0));
     let sumMeses = 0;
-    for (let k = from.getFullYear() * 12 + from.getMonth(); k <= to.getFullYear() * 12 + to.getMonth(); k++) {
+    for (let k = Math.min(...porMes.keys()); k <= Math.max(...porMes.keys()); k++) {
       const year = Math.floor(k / 12); const month = (k % 12) + 1;
       const rows = await getLiquidacionPorFecha(g.id, month, year, {});
-      const txs = await getPagosDelMes(g.id, month, year, {});
       const t = computeGrandTotalsPorFecha(rows);
       sumMeses += t.grandTotal;
-      const sumTx = r2(txs.reduce((s, x) => s + x.amount, 0));
+      const sumTx = r2(porMes.get(k) || 0);
       if (Math.abs(t.grandTotal - sumTx) > 0.02) diffs.push(`${g.name} ${month}/${year}: total ${t.grandTotal} ≠ recibos ${sumTx}`);
       for (const r of rows) {
         for (const m of r.porMes) {
@@ -60,7 +69,7 @@ const r2 = (n) => Math.round(n * 100) / 100;
         }
       }
     }
-    if (Math.abs(r2(sumMeses) - r2(range._sum.amount || 0)) > 0.02) diffs.push(`${g.name}: Σ meses ${r2(sumMeses)} ≠ Σ recibos ${r2(range._sum.amount)}`);
+    if (Math.abs(r2(sumMeses) - sumRecibos) > 0.02) diffs.push(`${g.name}: Σ meses ${r2(sumMeses)} ≠ Σ recibos ${sumRecibos}`);
 
     // Debe de cada deuda del mes actual = Control Mensual de ese mes. Primero se "abre" cada mes
     // en Control Mensual (que lo refresca, como al entrar a la pantalla) y después se compara.
@@ -89,6 +98,6 @@ const r2 = (n) => Math.round(n * 100) / 100;
     diffs.forEach((d) => console.log('  - ' + d));
     process.exit(1);
   }
-  console.log('OK: Liquidación = recibos del mes = pestaña Pagos, y cada Debe = Control Mensual.');
+  console.log('OK: Liquidación = recibos del mes (adelantos en el mes que pagan), y cada Debe = Control Mensual.');
   process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

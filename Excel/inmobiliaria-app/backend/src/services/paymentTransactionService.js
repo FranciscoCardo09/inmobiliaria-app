@@ -650,7 +650,8 @@ const getPaymentHistory = async (groupId, filters = {}) => {
   const where = { groupId };
 
   // Pestaña Pagos = lo que ENTRÓ en el mes: filtro por FECHA DE PAGO (2026-12-04, pedido del
-  // usuario), la misma ventana que usa la Liquidación (`monthRange`). Antes filtraba por el mes
+  // usuario). La Liquidación difiere sólo en los pagos adelantados, que pasan al mes que pagan
+  // (`mesLiquidacion`, 2026-12-16); acá siguen por fecha para cuadrar caja. Antes filtraba por el mes
   // al que se imputaba el pago: un pago de marzo de una deuda de enero aparecía en enero.
   if (month && year) {
     const { monthRange } = require('./liquidacionPorFecha');

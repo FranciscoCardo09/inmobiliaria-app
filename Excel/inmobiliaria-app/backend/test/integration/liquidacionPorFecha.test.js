@@ -1,8 +1,9 @@
 /*
  * Liquidación por FECHA DE PAGO (diseño confirmado por el usuario 2026-12-04), con el flujo real:
  *   - el reporte del mes M muestra los recibos con fecha en M, agrupados por mes de origen;
+ *     un pago adelantado de un mes futuro va al reporte de ESE mes (2026-12-16);
  *   - ningún peso aparece en dos meses (Σ de todos los meses = Σ de todos los recibos);
- *   - el total del mes = el de la pestaña Pagos;
+ *   - el total del mes = el de la pestaña Pagos (salvo los adelantos);
  *   - efectivo del mismo día junto, cada transferencia aparte;
  *   - saldo a favor: línea chica en el mes que se genera, "−$X" en el detalle del mes que se aplica;
  *   - Deudas: todos los meses que debe, aunque no haya pagado nada, con el "Debe" de Control Mensual;
@@ -199,5 +200,64 @@ test('PDF, Word, HTML y Excel se generan con los mismos totales', withSeed(
     const fmt = (n) => Number(n).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     assert.ok(html.includes(fmt(t.grandTotal)), 'el HTML muestra el total cobrado');
     assert.ok(html.includes('DEUDAS'), 'el HTML muestra lo que sigue debiendo');
+  },
+));
+
+/*
+ * Pago ADELANTADO (pedido del usuario 2026-12-16, caso Giuliano): el 30/11 paga diciembre → sale
+ * en la Liquidación de diciembre, con su fecha real. La pestaña Pagos sigue por fecha de pago.
+ */
+test('pago adelantado: el 30/11 paga diciembre, cada mes sale en su Liquidación', withSeed(
+  { rent: 100000, startMonth: 11 },
+  async (s) => {
+    const owner = await prisma.owner.create({ data: { groupId: s.group.id, name: 'Propietaria Test', dni: '99999999', phone: '0' } });
+    await prisma.property.update({ where: { id: s.contract.propertyId }, data: { ownerId: owner.id } });
+    await openMonth(s, 11);
+    await openMonth(s, 12);
+    await pay(s, 11, 100000, [2026, 11, 5]);
+    await pay(s, 12, 100000, [2026, 11, 30]);
+
+    for (const filtro of [
+      [null, null, null],
+      [null, null, [s.contract.id]],
+      [null, owner.id, null],
+      [[s.contract.propertyId], null, null],
+    ]) {
+      const [props, own, contratos] = filtro;
+      const de = async (m) => (await getLiquidacionesAllContracts(s.group.id, m, 2026, props, { honorariosPercent: 10 }, own, contratos))[0];
+      const nov = await de(11);
+      const dic = await de(12);
+      assertFila(nov); assertFila(dic);
+      assert.deepStrictEqual(nov.porMes.map((m) => m.periodMonth), [11], 'noviembre: sólo noviembre');
+      assert.deepStrictEqual(dic.porMes.map((m) => m.periodMonth), [12], 'diciembre: el adelanto');
+      near(nov.totalCobrado, 100000, 'noviembre cobrado');
+      near(dic.totalCobrado, 100000, 'diciembre cobrado');
+      near(nov.honorarios.monto, 10000, 'honorarios de noviembre, una vez');
+      near(dic.honorarios.monto, 10000, 'honorarios de diciembre, una vez');
+      assert.strictEqual(dic.deudas.length, 0, 'diciembre no debe nada');
+      assert.strictEqual(new Date(dic.pagos[0].fecha).toISOString().slice(0, 10), '2026-11-30', 'con su fecha real');
+    }
+
+    const hist = await getPaymentHistory(s.group.id, { month: 11, year: 2026 });
+    near(hist.totalAmount, 200000, 'pestaña Pagos de noviembre: todo lo que entró en noviembre');
+  },
+));
+
+test('adelanto parcial el 30/11 y el resto el 5/12: los dos pagos en diciembre, nada en noviembre', withSeed(
+  { rent: 100000, services: [{ name: 'AGUA' }], startMonth: 12 },
+  async (s) => {
+    await openMonth(s, 12);
+    await svc(s, 12, 'AGUA', 9000);
+    await pay(s, 12, 60000, [2026, 11, 30]);
+    await pay(s, 12, 49000, [2026, 12, 5]);
+    await assertAudit(s.group.id, 'adelanto parcial');
+    assert.strictEqual(await liq(s, 11), undefined, 'noviembre: no aparece');
+    const dic = await liq(s, 12);
+    assertFila(dic);
+    assert.strictEqual(dic.pagos.length, 2, 'los dos pagos');
+    near(dic.totalCobrado, 109000, 'diciembre: adelanto + resto');
+    assert.strictEqual(dic.deudas.length, 0, 'sin deuda');
+    const all = await prisma.paymentTransaction.aggregate({ where: { groupId: s.group.id }, _sum: { amount: true } });
+    near(dic.totalCobrado, all._sum.amount, 'Σ de los reportes = Σ de los recibos');
   },
 ));

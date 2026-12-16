@@ -3,8 +3,11 @@
 /**
  * LIQUIDACIÓN POR FECHA DE PAGO (diseño confirmado por el usuario 2026-12-04).
  *
- * La Liquidación del mes M muestra LO QUE SE PAGÓ EN M: los recibos con `paymentDate` en M,
- * la misma consulta que la pestaña Pagos (`getPagosDelMes`). Cada peso aparece en un solo mes.
+ * La Liquidación del mes M muestra LO QUE SE PAGÓ EN M: los recibos con `paymentDate` en M.
+ * Excepción (usuario, 2026-12-16): un pago ADELANTADO va al mes que paga (el 30/11 paga
+ * diciembre → Liquidación de diciembre, con su fecha real). Ver `mesLiquidacion`.
+ * La pestaña Pagos sigue estrictamente por fecha (`monthRange`): puede diferir por los adelantos.
+ * Cada peso aparece en un solo mes.
  *
  * Por contrato:
  *   - "Pagos de <M>": la lista de pagos (efectivo del mismo día junto, cada transferencia
@@ -39,6 +42,34 @@ const monthRange = (month, year) => ({
   lte: new Date(year, month, 0, 23, 59, 59, 999),
 });
 
+/**
+ * Mes de la Liquidación en el que sale un recibo: el más tardío entre el de su fecha de pago y
+ * el mes que paga. Un atraso sale cuando se cobra; un adelanto, en el mes que adelanta.
+ */
+const mesLiquidacion = (paymentDate, periodMonth, periodYear) => {
+  const f = new Date(paymentDate);
+  const month = f.getMonth() + 1; const year = f.getFullYear();
+  return monthKey(periodMonth, periodYear) > monthKey(month, year)
+    ? { month: periodMonth, year: periodYear }
+    : { month, year };
+};
+
+/** La regla de `mesLiquidacion` como filtro de PaymentTransaction. */
+const liquidacionWhere = (month, year) => {
+  const fecha = monthRange(month, year);
+  return {
+    OR: [
+      // Pagado en el mes, de este mes o de uno anterior.
+      {
+        paymentDate: fecha,
+        monthlyRecord: { OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lte: month } }] },
+      },
+      // Pagado antes, por adelantado, para este mes.
+      { paymentDate: { lt: fecha.gte }, monthlyRecord: { periodYear: year, periodMonth: month } },
+    ],
+  };
+};
+
 const contractWhere = (groupId, { contractIds, propertyIds, ownerId } = {}) => {
   // Igual que antes: un contrato RENOVADO sigue siendo dueño de sus meses (M-26); uno
   // rescindido sin renovar también tiene que aparecer si debe o pagó algo.
@@ -50,11 +81,12 @@ const contractWhere = (groupId, { contractIds, propertyIds, ownerId } = {}) => {
 };
 
 /**
- * Pagos (recibos) con fecha en el mes. Fuente ÚNICA de la pestaña Pagos y de la Liquidación.
+ * Pagos (recibos) que salen en la Liquidación del mes (`mesLiquidacion`).
  * @returns {Promise<Array>} PaymentTransaction con conceptos y su mes de origen
  */
 const getPagosDelMes = async (groupId, month, year, filters = {}) => {
-  const where = { groupId, paymentDate: monthRange(month, year) };
+  // En AND: `where.OR` es de la búsqueda y `where.monthlyRecord` de los filtros.
+  const where = { groupId, AND: [liquidacionWhere(Number(month), Number(year))] };
   const mr = {};
   if (filters.contractIds?.length) mr.contractId = { in: filters.contractIds };
   if (filters.contractId) mr.contractId = filters.contractId;
@@ -120,7 +152,7 @@ const diasDeMora = (tx, concept, record) => {
 /**
  * Lo pagado EN EL MES para UN mes de origen (un MonthlyRecord), en renglones para el inquilino.
  * @param {object} record     MonthlyRecord con services, transactions (todas), debt
- * @param {Array}  monthTxs   recibos de ese record con fecha en el mes del reporte
+ * @param {Array}  monthTxs   recibos de ese record que salen en el mes del reporte (incluye adelantos)
  * @param {object} contract   para el ajuste del alquiler (rentHistory)
  */
 const buildPagadoDelMes = (record, monthTxs, contract, monthStart) => {
@@ -724,6 +756,6 @@ module.exports = {
   liquidacionBox,
   liquidacionDisplayLines,
   getPagosDelMes, getLiquidacionPorFecha, computeGrandTotalsPorFecha,
-  buildPagadoDelMes, buildDeudaDelMes, calcHonorarios, monthRange, MONTH_NAMES,
+  buildPagadoDelMes, buildDeudaDelMes, calcHonorarios, monthRange, mesLiquidacion, MONTH_NAMES,
   expandRenewalChain, vigenteDe, chainFrom,
 };

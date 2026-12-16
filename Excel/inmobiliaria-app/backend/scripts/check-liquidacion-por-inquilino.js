@@ -4,7 +4,8 @@
  *
  * Para cada contrato del grupo y cada mes con cobros en su cadena de renovación, pide la
  * Liquidación seleccionando ese contrato (igual que la pantalla) y compara:
- *   - lo cobrado en el reporte = Σ recibos con fecha en el mes de la cadena (PaymentTransaction);
+ *   - lo cobrado en el reporte = Σ recibos de la cadena que van a ese mes (`mesLiquidacion`:
+ *     por fecha de pago; los adelantos, en el mes que pagan);
  *   - el reporte no puede quedar vacío si hay recibos (caso Chividini nov-2026).
  * Y por grupo y mes, sin filtro: Σ reporte = Σ recibos del grupo.
  *
@@ -19,13 +20,16 @@ if (process.env.TZ !== 'UTC') {
   process.exit(2);
 }
 const prisma = require('../src/lib/prisma');
-const { getLiquidacionPorFecha, expandRenewalChain } = require('../src/services/liquidacionPorFecha');
+const { getLiquidacionPorFecha, expandRenewalChain, mesLiquidacion } = require('../src/services/liquidacionPorFecha');
 const r2 = (n) => Math.round(n * 100) / 100;
 const grupoArg = process.argv.find((a) => a.startsWith('--grupo='));
 const soloGrupo = grupoArg ? grupoArg.slice('--grupo='.length) : null;
 const anioArg = process.argv.find((a) => a.startsWith('--anio='));
 const soloAnio = anioArg ? Number(anioArg.slice('--anio='.length)) : null;
-const keyOf = (d) => d.getFullYear() * 12 + d.getMonth();
+const keyOf = (t) => {
+  const m = mesLiquidacion(t.paymentDate, t.monthlyRecord.periodMonth, t.monthlyRecord.periodYear);
+  return m.year * 12 + m.month - 1;
+};
 const enAnio = (k) => soloAnio === null || Math.floor(k / 12) === soloAnio;
 
 (async () => {
@@ -37,7 +41,7 @@ const enAnio = (k) => soloAnio === null || Math.floor(k / 12) === soloAnio;
   for (const g of groups) {
     const txs = await prisma.paymentTransaction.findMany({
       where: { groupId: g.id },
-      select: { amount: true, paymentDate: true, monthlyRecord: { select: { contractId: true } } },
+      select: { amount: true, paymentDate: true, monthlyRecord: { select: { contractId: true, periodMonth: true, periodYear: true } } },
     });
     if (!txs.length) continue;
 
@@ -46,7 +50,7 @@ const enAnio = (k) => soloAnio === null || Math.floor(k / 12) === soloAnio;
     const porMesGrupo = new Map();
     for (const t of txs) {
       const cid = t.monthlyRecord.contractId;
-      const k = keyOf(t.paymentDate);
+      const k = keyOf(t);
       if (!porContrato.has(cid)) porContrato.set(cid, new Map());
       const m = porContrato.get(cid);
       m.set(k, (m.get(k) || 0) + t.amount);

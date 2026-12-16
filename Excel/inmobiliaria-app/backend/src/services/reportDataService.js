@@ -178,7 +178,7 @@ const resolveOwnerBank = (owner, property) => {
 // ============================================
 //
 // Desde 2026-12-04 la Liquidación del mes M se arma con los recibos con fecha en M
-// (diseño confirmado por el usuario). Estas funciones conservan las firmas que usan los
+// (los adelantos, en el mes que pagan; diseño confirmado por el usuario). Estas funciones conservan las firmas que usan los
 // controladores, el mail a propietarios y los templates; el armado vive en un solo lugar.
 
 /** Liquidación de UN contrato en el mes (fila del reporte general) o null. */
