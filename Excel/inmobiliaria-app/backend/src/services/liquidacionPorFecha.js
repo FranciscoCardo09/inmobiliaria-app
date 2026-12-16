@@ -324,6 +324,29 @@ const netCreditSilently = (lines, amount) => {
   return lines.filter((l) => Math.abs(l.importe) >= 0.005);
 };
 
+/**
+ * Alquiler y descuentos/bonificaciones cargados en el mes. Informativo: en un mes sin pagos, y en
+ * recibos viejos que no guardaron el renglón, el alquiler viene neto y el descuento no se ve.
+ */
+const alquilerYDescuentos = (record) => ({
+  alquilerMes: record.rentAmount || 0,
+  descuentos: (record.services || []).filter((sv) => DISCOUNT_CATS.has(sv.conceptType?.category) && sv.amount)
+    .map((sv) => ({ concepto: formatServiceLabel(sv), importe: -Math.abs(sv.amount) })),
+});
+
+/**
+ * Lo del mes del reporte que se pagó en meses SIGUIENTES (al mirar un mes viejo). Informativo: no
+ * suma a lo cobrado; evita que un pago parcial ya saldado después parezca un mes completo.
+ */
+const pagadoDespues = (record, contract, month, year) => {
+  if (record.periodMonth !== month || record.periodYear !== year) return null;
+  const desde = new Date(year, month, 1, 0, 0, 0);
+  const txs = (record.transactions || []).filter((t) => new Date(t.paymentDate) >= desde);
+  if (!txs.length) return null;
+  const p = buildPagadoDelMes(record, txs, contract, desde);
+  return { renglones: p.renglones, subtotal: round2(p.cash - p.sobrepago) };
+};
+
 const buildDeudaDelMes = async (record, contract, holidays, debtPreloaded, { isPostExpiry = !!record.isPostExpiry } = {}) => {
   const { computeRecordLiveFigures } = require('./monthlyRecordService');
   const { calculateDebtPunitory } = require('./debtService');
@@ -600,6 +623,8 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
       renglones: p.renglones,
       subtotal: round2(p.cash - p.sobrepago),
       saldoAFavorGenerado: p.sobrepago,
+      ...alquilerYDescuentos(record),
+      despues: pagadoDespues(record, contract, Number(month), Number(year)),
     });
     row.totalCobrado = round2(row.totalCobrado + p.cash);
     row.saldoAFavorGenerado = round2(row.saldoAFavorGenerado + p.sobrepago);
@@ -638,6 +663,9 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
     const d = await buildDeudaDelMes(record, contract, await holidaysFor(record.periodYear), debtPreloaded, { isPostExpiry: !!slot.isPostExpiry });
     if (!d) continue;
     d.contratoId = contract.id;
+    d.mesContrato = contractMonthOfRecord(record);
+    Object.assign(d, alquilerYDescuentos(record));
+    d.despues = pagadoDespues(record, contract, Number(month), Number(year));
     const row = rowFor(contract);
     row.deudas.push(d);
     row.totalAdeudado = round2(row.totalAdeudado + d.debe);
