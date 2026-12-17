@@ -245,7 +245,11 @@ const createContract = async (req, res, next) => {
       if (!adjIndex || adjIndex.groupId !== groupId) {
         return ApiResponse.badRequest(res, 'Índice de ajuste invalido');
       }
-      const realCurrentMonth = Math.max(startMonthVal, Math.min(startMonthVal + elapsedMonths, startMonthVal + resolvedDurationMonths - 1));
+      const realCurrentMonth = computeCurrentMonth({
+        startDate: parsedStartDate,
+        startMonth: startMonthVal,
+        durationMonths: resolvedDurationMonths,
+      });
 
       nextAdjMonth = calculateNextAdjustmentMonth(
         startMonthVal,
