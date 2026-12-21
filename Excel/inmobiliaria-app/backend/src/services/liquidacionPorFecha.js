@@ -347,6 +347,48 @@ const pagadoDespues = (record, contract, month, year) => {
   return { renglones: p.renglones, subtotal: round2(p.cash - p.sobrepago) };
 };
 
+/**
+ * Lo que falta de servicios en una Deuda formal, servicio por servicio (Agua, Municipalidad...).
+ * Parte de lo que dejan sin cubrir los recibos del mes (`computeCoverage`) y descuenta, en el
+ * orden del cobro (servicios primero), lo que falte para llegar a `total` (crédito aplicado, etc.).
+ * `total` es el `remainingServices` de la Deuda: el desglose nunca cambia el importe. Si los
+ * servicios del mes no alcanzan para explicarlo, queda la línea única «Servicios».
+ */
+const serviciosDeLaDeuda = (record, total) => {
+  if (total <= 0.005) return [];
+  const unaLinea = [{ concepto: 'Servicios', importe: round2(total) }];
+  const rem = computeCoverage(record, record.transactions || []).remaining.services
+    .filter((s) => s.amount > 0.005).map((s) => ({ ...s }));
+  let sobra = round2(rem.reduce((t, s) => t + s.amount, 0) - total);
+  if (sobra < -1 || !rem.length) return unaLinea;
+  for (const sv of rem) {
+    if (sobra <= 0.005) break;
+    const a = Math.min(sobra, sv.amount);
+    sv.amount = round2(sv.amount - a); sobra = round2(sobra - a);
+  }
+  const lineas = rem.filter((s) => s.amount > 0.005)
+    .map((s) => ({ concepto: s.service ? formatServiceLabel(s.service) : s.name, importe: s.amount }));
+  // Diferencia de centavos (sobra < 0): va al último renglón para que la suma dé exacto.
+  const dif = round2(total - lineas.reduce((t, l) => t + l.importe, 0));
+  if (Math.abs(dif) > 1 || !lineas.length) return unaLinea;
+  lineas[lineas.length - 1].importe = round2(lineas[lineas.length - 1].importe + dif);
+  return lineas;
+};
+
+/**
+ * Lo que se pagó de un mes VIEJO antes del mes del reporte (recibos con fecha anterior). Con
+ * esto el PDF muestra el mes entero: total del mes − ya pagado = debe. Informativo: no suma a lo
+ * cobrado del reporte.
+ */
+const pagadoAntes = (record, contract, month, year) => {
+  if (monthKey(record.periodMonth, record.periodYear) >= monthKey(month, year)) return null;
+  const desde = new Date(year, month - 1, 1, 0, 0, 0);
+  const txs = (record.transactions || []).filter((t) => new Date(t.paymentDate) < desde);
+  if (!txs.length) return null;
+  const p = buildPagadoDelMes(record, txs, contract, desde);
+  return { renglones: p.renglones, subtotal: round2(p.cash - p.sobrepago) };
+};
+
 const buildDeudaDelMes = async (record, contract, holidays, debtPreloaded, { isPostExpiry = !!record.isPostExpiry } = {}) => {
   const { computeRecordLiveFigures } = require('./monthlyRecordService');
   const { calculateDebtPunitory } = require('./debtService');
@@ -363,7 +405,7 @@ const buildDeudaDelMes = async (record, contract, holidays, debtPreloaded, { isP
     const pun = round2((x.unpaidAccumulatedPunitory || 0) + x.amount);
     const dias = debtDelinquencyDays(debt, x.endDate || null);
     add(alquilerLabel(contract, record), x.remainingRent || 0, 'ALQUILER');
-    add('Servicios', x.remainingServices || 0, 'SERVICIO');
+    for (const sv of serviciosDeLaDeuda(record, x.remainingServices || 0)) add(sv.concepto, sv.importe, 'SERVICIO');
     add('IVA 21%', x.iva || 0, 'IVA');
     add(`Punitorios (${dias} días)`, pun, 'PUNITORIOS');
     const sum = round2(lines.reduce((s, l) => s + l.importe, 0));
@@ -625,6 +667,7 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
       saldoAFavorGenerado: p.sobrepago,
       ...alquilerYDescuentos(record),
       despues: pagadoDespues(record, contract, Number(month), Number(year)),
+      antes: pagadoAntes(record, contract, Number(month), Number(year)),
     });
     row.totalCobrado = round2(row.totalCobrado + p.cash);
     row.saldoAFavorGenerado = round2(row.saldoAFavorGenerado + p.sobrepago);
@@ -666,6 +709,7 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
     d.mesContrato = contractMonthOfRecord(record);
     Object.assign(d, alquilerYDescuentos(record));
     d.despues = pagadoDespues(record, contract, Number(month), Number(year));
+    d.antes = pagadoAntes(record, contract, Number(month), Number(year));
     const row = rowFor(contract);
     row.deudas.push(d);
     row.totalAdeudado = round2(row.totalAdeudado + d.debe);

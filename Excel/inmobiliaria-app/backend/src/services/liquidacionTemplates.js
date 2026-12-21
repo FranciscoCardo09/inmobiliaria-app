@@ -149,7 +149,55 @@ const ticketDelMes = (row) => {
   };
 };
 
-const ITEM_H = { title: 17, title2: 25, line: 14, total: 19, banda: 28, falta: 20, aFavor: 20, blueTitle: 25, blueTotal: 18, cierre: 22 };
+const textoConcepto = (l, mes) => (l.tipo === 'ALQUILER' ? alquilerConPeriodo(l.concepto, mes)
+  : l.tipo === 'SALDO_A_FAVOR' ? 'Saldo a favor de un mes anterior' : l.concepto);
+
+const ORDEN_TIPOS = ['ALQUILER', 'SERVICIO', 'IVA', 'PUNITORIOS', 'OTROS', 'DESCUENTO', 'SALDO_A_FAVOR'];
+const posTipo = (t) => (ORDEN_TIPOS.includes(t) ? ORDEN_TIPOS.indexOf(t) : 4.5);
+
+/**
+ * Un mes anterior al del reporte, entero, como el ticket del mes actual (pedido del usuario
+ * 2026-12-21): conceptos → TOTAL → YA PAGADO (lo pagado antes y en el mes del reporte) → DEBE.
+ * Sólo ordena renglones de la fila: Σ antes = antes.subtotal, Σ pago = pago.subtotal,
+ * Σ deuda = deuda.debe, así que total − ya pagado = debe siempre.
+ */
+const detalleMesViejo = (pago, deuda, C) => {
+  const mes = deuda || pago;
+  const juntos = new Map();
+  const sumar = (l) => {
+    if (Math.abs(l.importe) < 0.005) return;
+    const k = claveConcepto(l);
+    const x = juntos.get(k);
+    if (x) x.importe = r2(x.importe + l.importe); else juntos.set(k, { ...l });
+  };
+  // La deuda primero: su rótulo es el vigente (días de punitorios a hoy).
+  (deuda?.renglones || []).forEach(sumar);
+  (pago?.renglones || []).forEach(sumar);
+  (mes.antes?.renglones || []).forEach(sumar);
+  const lineas = [...juntos.values()].filter((l) => Math.abs(l.importe) >= 0.005)
+    .sort((x, y) => posTipo(x.tipo) - posTipo(y.tipo));
+  const cargos = lineas.filter((l) => l.importe > 0);
+  const rebajas = lineas.filter((l) => l.importe < 0);
+  const suma = (ls) => r2(ls.reduce((t, l) => t + l.importe, 0));
+  const yaPagado = r2((mes.antes?.subtotal || 0) + (pago?.subtotal || 0));
+  const debe = deuda ? deuda.debe : 0;
+
+  const out = [{ k: 'sub', text: mes.periodLabel }];
+  for (const l of cargos) out.push({ k: 'line', ind: true, text: textoConcepto(l, mes), amount: l.importe });
+  out.push({ k: 'subTotal', text: `TOTAL ${mes.periodLabel.toUpperCase()}`, amount: suma(cargos) });
+  if (rebajas.length) {
+    for (const l of rebajas) out.push({ k: 'line', ind: true, text: textoConcepto(l, mes), amount: l.importe, color: C.green });
+    out.push({ k: 'subTotal', text: 'TOTAL A PAGAR', amount: suma(lineas) });
+  }
+  const estado = yaPagado <= 0.005 ? 'No pagó' : debe > 0.005 ? 'Pagó una parte' : 'Pagó completo';
+  const tono = yaPagado <= 0.005 ? { color: C.red, bg: C.redBg } : debe > 0.005 ? { color: C.amber, bg: C.amberBg } : { color: C.green, bg: C.greenBg };
+  out.push({ k: 'bandaChica', text: 'YA PAGADO', nota: estado, amount: yaPagado, ...tono });
+  if (debe > 0.005) out.push({ k: 'falta', ind: true, text: `DEBE ${mes.periodLabel.toUpperCase()}`, amount: debe });
+  if ((pago?.saldoAFavorGenerado || 0) > 0.005) out.push({ k: 'aFavor', ind: true, text: 'Pagó de más: le queda a favor', amount: pago.saldoAFavorGenerado });
+  return out;
+};
+
+const ITEM_H = { sub: 16, subTotal: 18, bandaChica: 24, title: 17, title2: 25, line: 14, total: 19, banda: 28, falta: 20, aFavor: 20, blueTitle: 25, blueTotal: 18, cierre: 22 };
 
 /** Encabezado y renglones del recuadro de un contrato. */
 const tarjetaContrato = (row, P) => {
@@ -169,13 +217,8 @@ const tarjetaContrato = (row, P) => {
   else if (t) estado = { label: 'PAGO COMPLETO', ...VERDE };
 
   const items = [];
-  if (oldDebts.length) {
-    items.push({ k: 'title', text: 'Deudas acumuladas' });
-    for (const d of oldDebts) items.push({ k: 'line', text: `Período ${d.periodLabel}`, amount: d.debe });
-    items.push({ k: 'total', text: 'Total deuda', amount: r2(oldDebts.reduce((s, d) => s + d.debe, 0)) });
-  }
   if (t) {
-    items.push({ k: oldDebts.length ? 'title2' : 'title', text: `Liquidación ${row.periodo.label}` });
+    items.push({ k: 'title', text: `Liquidación ${row.periodo.label}` });
     for (const l of t.cargos) items.push({ k: 'line', text: l.concepto, amount: l.importe });
     items.push({ k: 'total', text: 'TOTAL DEL MES', amount: t.total });
     if (t.rebajas.length) {
@@ -189,14 +232,17 @@ const tarjetaContrato = (row, P) => {
     if (t.falta > 0.005) items.push({ k: 'falta', text: 'FALTA PAGAR', amount: t.falta });
     if (t.aFavor > 0.005) items.push({ k: 'aFavor', text: 'Pagó de más: le queda a favor', amount: t.aFavor });
   }
-  if (otherPaid.length) {
-    const total = r2(otherPaid.reduce((s, m) => s + m.subtotal + (m.saldoAFavorGenerado || 0), 0));
-    const aFavor = r2(otherPaid.reduce((s, m) => s + (m.saldoAFavorGenerado || 0), 0));
-    items.push({ k: 'blueTitle', text: `Cobrado de deudas anteriores (en ${row.periodo.label})` });
-    for (const m of otherPaid) items.push({ k: 'line', text: `Período ${m.periodLabel}`, amount: m.subtotal });
-    if (aFavor > 0.005) items.push({ k: 'line', text: 'Pagó de más: le queda a favor', amount: aFavor });
-    items.push({ k: 'blueTotal', text: 'Total cobrado períodos ant.', amount: total });
-    if (t?.cobrado > 0.005) items.push({ k: 'cierre', text: `TOTAL COBRADO EN ${row.periodo.label.toUpperCase()}`, amount: row.totalCobrado });
+  // Deudas acumuladas: todo mes anterior que debe o que se pagó en el mes del reporte, en orden.
+  const ym = (x) => x.periodYear * 12 + x.periodMonth;
+  const viejos = [...new Set([...otherPaid, ...oldDebts].map(ym))].sort((a, b) => a - b);
+  if (viejos.length) {
+    items.push({ k: t ? 'title2' : 'title', text: 'Deudas acumuladas' });
+    for (const k of viejos) {
+      items.push(...detalleMesViejo(otherPaid.find((m) => ym(m) === k), oldDebts.find((d) => ym(d) === k), C));
+    }
+    const pagadoDeudas = r2(otherPaid.reduce((s, m) => s + m.subtotal + (m.saldoAFavorGenerado || 0), 0));
+    if (pagadoDeudas > 0.005) items.push({ k: 'blueTotal', text: `Total pagado de deudas en ${row.periodo.label}`, amount: pagadoDeudas });
+    items.push({ k: 'cierre', text: 'TOTAL DEUDA ACUMULADA', amount: r2(oldDebts.reduce((s, d) => s + d.debe, 0)), color: ROJO });
   }
   if (oldDebts.length && t?.falta > 0.005) items.push({ k: 'cierre', text: 'TOTAL SIN ABONAR (deudas + mes actual)', amount: row.totalAdeudado, color: ROJO });
   return { estado, items };
@@ -207,10 +253,21 @@ const drawBoxPDF = (doc, P, state, row, currency) => {
   const L = PAGE.margin;
   const c = tarjetaContrato(row, P);
   const h = 38 + c.items.reduce((s, it) => s + ITEM_H[it.k], 0) + 8;
-  if (state.y + h + 10 > PAGE.height - PAGE.margin - 2) { doc.addPage(); state.y = PAGE.margin; }
+  const fondo = PAGE.height - PAGE.margin - 2;
+  // Un recuadro que no entra en una página entera (muchas deudas con su detalle) se corta y
+  // sigue en la siguiente; si entra, se pasa entero a una hoja nueva como siempre.
+  const hoja = fondo - PAGE.margin;
+  // También se corta un recuadro grande (más de media hoja) que no entra en lo que queda, para
+  // no dejar una página casi vacía.
+  const partido = h > hoja || (state.y + h + 10 > fondo && h > hoja / 2 && fondo - state.y > 150);
+  if (!partido && state.y + h + 10 > fondo) { doc.addPage(); state.y = PAGE.margin; }
+  if (partido && state.y + 38 + 60 > fondo) { doc.addPage(); state.y = PAGE.margin; }
   const y = state.y;
-  P.fillR(doc, L, y, W, h, C.white, 3);
-  P.strokeR(doc, L, y, W, h, C.light, 0.6, 3);
+  let tramo = y;
+  if (!partido) {
+    P.fillR(doc, L, y, W, h, C.white, 3);
+    P.strokeR(doc, L, y, W, h, C.light, 0.6, 3);
+  }
 
   const addr = [row.propiedad?.direccion, row.propiedad?.piso ? `Piso ${row.propiedad.piso}` : null, row.propiedad?.depto].filter(Boolean).join(', ');
   const una = { lineBreak: false, ellipsis: true, height: 10 };
@@ -232,11 +289,19 @@ const drawBoxPDF = (doc, P, state, row, currency) => {
   const fila = (it, dy, { font = F.r, size = 8, color = C.dark, x = L + 12 } = {}) => {
     doc.font(font).fontSize(size).fillColor(color).text(it.text, x, iy + dy, { width: W * 0.66, ...una, height: size + 2 });
     const importe = it.amount < 0 ? `- ${fmt(-it.amount, currency)}` : fmt(it.amount, currency);
-    doc.text(importe, L + 12, iy + dy, { width: W - 34, align: 'right', lineBreak: false });
+    if (it.amount != null) doc.text(importe, L + 12, iy + dy, { width: W - 34, align: 'right', lineBreak: false });
   };
   for (const it of c.items) {
+    if (partido && iy + ITEM_H[it.k] + 8 > fondo) {
+      P.strokeR(doc, L, tramo, W, iy + 4 - tramo, C.light, 0.6, 3);
+      doc.addPage();
+      tramo = PAGE.margin;
+      iy = PAGE.margin + 8;
+    }
     if (it.k === 'title' || it.k === 'title2') doc.font(F.b).fontSize(8.5).fillColor(C.black).text(it.text, L + 12, iy + (it.k === 'title2' ? 9 : 1));
-    else if (it.k === 'line') fila(it, 0, { color: it.color || C.dark, x: L + 22 });
+    else if (it.k === 'line') fila(it, 0, { color: it.color || C.dark, x: it.ind === 2 ? L + 42 : it.ind ? L + 32 : L + 22 });
+    else if (it.k === 'sub') fila({ text: it.text, amount: null }, 2, { font: F.b, color: C.black, x: L + 22 });
+    else if (it.k === 'subTotal') { raya(iy + 1, L + 32); fila(it, 4, { font: F.b, color: it.color || C.dark, x: L + 32 }); }
     else if (it.k === 'total') { raya(iy, L + 22); fila(it, 4, { font: F.b, color: C.black, x: L + 22 }); }
     else if (it.k === 'banda') {
       P.fillR(doc, L + 12, iy + 2, W - 24, 22, it.bg, 3);
@@ -244,14 +309,23 @@ const drawBoxPDF = (doc, P, state, row, currency) => {
       doc.font(F.b).fontSize(10);
       const x = L + 22 + doc.widthOfString(it.text) + 10;
       doc.font(F.r).fontSize(8).text(it.nota, x, iy + 9.5, { lineBreak: false });
-    } else if (it.k === 'falta') fila(it, 4, { font: F.b, size: 9, color: ROJO, x: L + 22 });
-    else if (it.k === 'aFavor') fila(it, 4, { font: F.b, color: it.color || AZUL, x: L + 22 });
+    } else if (it.k === 'bandaChica') {
+      P.fillR(doc, L + 22, iy + 3, W - 34, 18, it.bg, 3);
+      fila({ text: it.text, amount: it.amount }, 8, { font: F.b, size: 8.5, color: it.color, x: L + 32 });
+      doc.font(F.b).fontSize(8.5);
+      const x = L + 32 + doc.widthOfString(it.text) + 10;
+      doc.font(F.r).fontSize(7.5).text(it.nota, x, iy + 8.5, { lineBreak: false });
+    } else if (it.k === 'falta') fila(it, 4, { font: F.b, size: it.ind ? 8.5 : 9, color: ROJO, x: it.ind ? L + 32 : L + 22 });
+    else if (it.k === 'aFavor') fila(it, 4, { font: F.b, color: it.color || AZUL, x: it.ind ? L + 32 : L + 22 });
     else if (it.k === 'blueTitle') doc.font(F.b).fontSize(8).fillColor(AZUL).text(it.text, L + 12, iy + 9, { width: W - 24 });
     else if (it.k === 'blueTotal') fila(it, 2, { font: F.b, color: AZUL, x: L + 22 });
     else if (it.k === 'cierre') { raya(iy + 2); fila(it, 8, { font: F.b, size: 9, color: it.color || C.black }); }
     iy += ITEM_H[it.k];
   }
-  state.y = y + h + 10;
+  if (partido) {
+    P.strokeR(doc, L, tramo, W, iy + 8 - tramo, C.light, 0.6, 3);
+    state.y = iy + 18;
+  } else state.y = y + h + 10;
 };
 
 /** Recuadro de honorarios: sobre qué se calcula, el porcentaje, los gastos y el total. */
