@@ -21,6 +21,8 @@ const formatCurrency = (amount) => {
   return `$${Math.round(amount).toLocaleString('es-AR')}`
 }
 
+const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
+
 const formatDateShort = (dateStr) => {
   if (!dateStr) return '-'
   const d = new Date(dateStr)
@@ -269,7 +271,21 @@ export const MonthlyRecordRow = memo(function MonthlyRecordRow({
         <td className="text-xs">
           {(() => {
             const txs = record.transactions || []
-            if (txs.length === 0) return '-'
+            if (txs.length === 0) {
+              // Mes pagado sólo con saldo a favor: la fecha es la del pago que lo generó.
+              const o = record.creditOrigin
+              if (!o || record.status !== 'COMPLETE') return '-'
+              const medio = o.paymentMethod === 'TRANSFERENCIA' ? 'la transferencia' : 'el pago en efectivo'
+              return (
+                <span
+                  className="cursor-help underline decoration-dotted decoration-base-content/40"
+                  title={`Pagado con el saldo a favor de ${medio} del ${formatDateShort(o.paymentDate)} (${MESES[o.periodMonth - 1]} ${o.periodYear})`}
+                >
+                  {formatDateShort(o.paymentDate)}
+                  <span className="block text-[10px] text-base-content/60 no-underline">saldo a favor</span>
+                </span>
+              )
+            }
             const lastTx = txs[txs.length - 1]
             return (
               <div className="dropdown dropdown-hover dropdown-bottom dropdown-end">

@@ -526,6 +526,40 @@ const controlMensualSlot = (contract, month, year) => {
  * Before: 4-8 queries × N contracts = 600-1200 queries for 150 contracts
  * After: ~5 batch queries + individual creates/updates only for missing/changed records
  */
+/**
+ * Mes pagado SOLO con saldo a favor (sin recibos propios): Control Mensual no tenía fecha que
+ * mostrar. Se agrega `creditOrigin` = el último pago del contrato en un mes anterior, que es el
+ * que generó ese saldo (caso Yocsina dic-2026: la transferencia del 17/12 pagó Noviembre y el
+ * sobrante, Diciembre). Sólo lectura, una consulta para todos los contratos del mes.
+ */
+const attachCreditOrigin = async (records, month, year) => {
+  const sinRecibo = records.filter((r) => !(r.transactions || []).length && (r.previousBalance || 0) > 0.005);
+  if (!sinRecibo.length) return;
+  const txs = await prisma.paymentTransaction.findMany({
+    where: {
+      monthlyRecord: {
+        contractId: { in: [...new Set(sinRecibo.map((r) => r.contractId))] },
+        OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lt: month } }],
+      },
+    },
+    select: { paymentDate: true, paymentMethod: true, amount: true, monthlyRecord: { select: { contractId: true, periodMonth: true, periodYear: true } } },
+    orderBy: [{ paymentDate: 'desc' }, { createdAt: 'desc' }],
+  });
+  const ultimo = new Map();
+  for (const t of txs) if (!ultimo.has(t.monthlyRecord.contractId)) ultimo.set(t.monthlyRecord.contractId, t);
+  for (const r of sinRecibo) {
+    const t = ultimo.get(r.contractId);
+    if (!t) continue;
+    r.creditOrigin = {
+      paymentDate: t.paymentDate,
+      paymentMethod: t.paymentMethod,
+      amount: t.amount,
+      periodMonth: t.monthlyRecord.periodMonth,
+      periodYear: t.monthlyRecord.periodYear,
+    };
+  }
+};
+
 const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
   const month = parseInt(periodMonth);
   const year = parseInt(periodYear);
@@ -1286,6 +1320,7 @@ const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
     }
   }
 
+  await attachCreditOrigin(records, month, year);
   return records;
 };
 
