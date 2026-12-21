@@ -24,7 +24,7 @@
  */
 
 const prisma = require('../lib/prisma');
-const { round2, debtDelinquencyDays, getHolidaysForYear } = require('../utils/punitory');
+const { round2, debtDelinquencyDays, getHolidaysForYear, computeLiveRecordPunitory } = require('../utils/punitory');
 const { computeCoverage, applyCascade, RENT_TYPES, DISCOUNT_CATS } = require('../utils/paymentCoverage');
 const { formatServiceLabel } = require('../utils/serviceLabel');
 const { numeroATexto } = require('../utils/helpers');
@@ -536,6 +536,108 @@ const vigenteDe = (index, id) => {
 
 const expandRenewalChain = async (groupId, ids) => chainFrom(await renewalIndex(groupId), ids);
 
+/**
+ * Mes sin recibos propios pagado con el saldo a favor que generó un pago de ESTE reporte.
+ * Se agrega a `porMes` como pagado (renglones = lo que cubrió el crédito) y se descuenta del
+ * `saldoAFavorGenerado` del mes que lo generó. Invariante por fila: Σ subtotal + saldo a favor
+ * generado = efectivo cobrado (totalCobrado), igual que antes.
+ */
+const mesesPagadosConCreditoDelMes = async ({ ids, month, year, txs, rows, index, contractById }) => {
+  const filaDe = (contractId) => rows.get(vigenteDe(index, contractId));
+  const conSobrante = [...rows.values()].filter((r) => r.porMes.some((m) => (m.saldoAFavorGenerado || 0) > 0.005));
+  if (!conSobrante.length) return;
+  const reportTxIds = new Set(txs.map((t) => t.id));
+  const desde = monthKey(month, year) - 12;
+  const candidatos = (await prisma.monthlyRecord.findMany({
+    where: {
+      contractId: { in: ids },
+      previousBalance: { gt: 0.005 },
+      transactions: { none: {} },
+      OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lte: month } }],
+    },
+    include: { services: { include: { conceptType: true } }, debt: { select: { status: true } } },
+  })).filter((r) => !(r.debt && r.debt.status !== 'PAID') && monthKey(r.periodMonth, r.periodYear) > desde && conSobrante.includes(filaDe(r.contractId)))
+    .sort((a, b) => monthKey(a.periodMonth, a.periodYear) - monthKey(b.periodMonth, b.periodYear));
+  if (!candidatos.length) return;
+  // El último pago de la cadena antes de cada candidato: si es de este reporte, el crédito salió de acá.
+  const pagos = await prisma.paymentTransaction.findMany({
+    where: { monthlyRecord: { contractId: { in: ids } } },
+    select: { id: true, paymentDate: true, createdAt: true, monthlyRecord: { select: { contractId: true, periodMonth: true, periodYear: true } } },
+    orderBy: [{ paymentDate: 'desc' }, { createdAt: 'desc' }],
+  });
+  for (const record of candidatos) {
+    const row = filaDe(record.contractId);
+    const k = monthKey(record.periodMonth, record.periodYear);
+    const origen = pagos.find((t) => filaDe(t.monthlyRecord.contractId) === row
+      && monthKey(t.monthlyRecord.periodMonth, t.monthlyRecord.periodYear) < k);
+    if (!origen || !reportTxIds.has(origen.id)) continue;
+    const contract = contractById.get(record.contractId);
+    const iva = record.includeIva ? round2((record.rentAmount || 0) * 0.21) : 0;
+    const cov = computeCoverage(record, [], { iva });
+    const rem = { services: cov.remaining.services.map((sv) => ({ ...sv })), rent: cov.remaining.rent, iva: cov.remaining.iva };
+    const credito = round2(record.previousBalance);
+    const { applied, left } = applyCascade(rem, credito);
+    // Mora del mes si la plata entró después del vencimiento (moraPorCreditoTardio): la paga lo
+    // que sobra del crédito, igual que Control Mensual.
+    const live = computeLiveRecordPunitory(
+      { ...record, transactions: [], amountPaid: 0, creditDate: origen.paymentDate },
+      contract, await getHolidaysForYear(record.periodYear), { isFullyPaid: false },
+    );
+    const moraPagada = round2(live.creditPaidPunitory || 0);
+    const usado = round2(credito - left + moraPagada);
+    // Sólo un mes que el crédito pagó ENTERO (mora incluida); uno pagado en parte sigue como
+    // hasta ahora (debe el resto).
+    if (usado <= 0.005 || cov.remaining.total - (credito - left) > 1 || (live.amount || 0) > 1) continue;
+    // De ese crédito, lo que generaron los pagos de este reporte (el resto viene de antes).
+    let delMes = 0;
+    for (const m of row.porMes) {
+      if (delMes >= usado - 0.005) break;
+      const a = round2(Math.min(m.saldoAFavorGenerado || 0, usado - delMes));
+      if (a <= 0.005) continue;
+      m.saldoAFavorGenerado = round2(m.saldoAFavorGenerado - a);
+      delMes = round2(delMes + a);
+    }
+    if (delMes <= 0.005) continue;
+    row.saldoAFavorGenerado = round2(row.saldoAFavorGenerado - delMes);
+
+    const [pm, py] = prevMonth(record.periodMonth, record.periodYear);
+    const renglones = [];
+    if (applied.rent > 0.005) renglones.push({ concepto: alquilerLabel(contract, record), importe: applied.rent, tipo: 'ALQUILER' });
+    applied.services.forEach((a, i) => {
+      if (a <= 0.005) return;
+      const sv = rem.services[i].service;
+      const cat = sv?.conceptType?.category;
+      const base = sv ? formatServiceLabel(sv) : rem.services[i].name;
+      renglones.push({ concepto: cat === 'IMPUESTO' || cat === 'SERVICIO' ? `${base} (período ${MONTH_NAMES[pm]} ${py})` : base, importe: a, tipo: 'SERVICIO' });
+    });
+    if (applied.iva > 0.005) renglones.push({ concepto: 'IVA 21%', importe: applied.iva, tipo: 'IVA' });
+    if (moraPagada > 0.005) renglones.push({ concepto: `Punitorios (${live.days || 0} días)`, importe: moraPagada, tipo: 'PUNITORIOS' });
+    if (usado - delMes > 0.005) renglones.push({ concepto: 'Saldo a favor', importe: round2(-(usado - delMes)), tipo: 'SALDO_A_FAVOR' });
+    row.porMes.push({
+      contratoId: record.contractId,
+      periodMonth: record.periodMonth, periodYear: record.periodYear,
+      periodLabel: `${MONTH_NAMES[record.periodMonth]} ${record.periodYear}`,
+      mesContrato: contractMonthOfRecord(record),
+      renglones,
+      subtotal: delMes,
+      saldoAFavorGenerado: 0,
+      pagadoConSaldoAFavor: true,
+      ...alquilerYDescuentos(record),
+      despues: null,
+      antes: null,
+    });
+    // Honorarios: el saldo a favor cuenta en el mes que se aplica (regla 2026-12-04).
+    row.cobrado.alquiler = round2(row.cobrado.alquiler + applied.rent);
+    row.cobrado.servicios = round2(row.cobrado.servicios + applied.services.reduce((t, a) => t + a, 0));
+    row.cobrado.iva = round2(row.cobrado.iva + applied.iva);
+    row.cobrado.punitorios = round2(row.cobrado.punitorios + moraPagada);
+    for (const sv of record.services || []) {
+      if (DISCOUNT_CATS.has(sv.conceptType?.category)) continue;
+      row.serviciosDisponibles.push({ id: sv.id, concepto: `${formatServiceLabel(sv)} (${MONTH_NAMES[record.periodMonth]})`, importe: sv.amount });
+    }
+  }
+};
+
 const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
   const { getEmpresaData, resolveOwnerBank, groupTransaccionesByFecha } = require('./reportDataService');
   const { getOrCreateMonthlyRecords, controlMensualSlot } = require('./monthlyRecordService');
@@ -685,6 +787,12 @@ const getLiquidacionPorFecha = async (groupId, month, year, options = {}) => {
       });
     }
   }
+  // 1b) Meses pagados SÓLO con el saldo a favor que dejó un pago de este mes (caso Yocsina
+  // dic-2026: la transferencia del 17/12 pagó la deuda de Noviembre y el sobrante pagó Diciembre,
+  // que no tiene recibo propio). Pedido del usuario 2026-12-21: ese mes sale como pagado en este
+  // reporte y el sobrante deja de figurar como "saldo a favor". Lo cobrado (efectivo) no cambia:
+  // se pasa del saldo a favor generado al mes que pagó.
+  await mesesPagadosConCreditoDelMes({ ids, month: Number(month), year: Number(year), txs, rows, index, contractById });
   for (const [cid, list] of rawPagosByContract) rows.get(cid).pagos = groupTransaccionesByFecha(list);
   for (const row of rows.values()) row.porMes.sort((a, b) => monthKey(a.periodMonth, a.periodYear) - monthKey(b.periodMonth, b.periodYear));
 
