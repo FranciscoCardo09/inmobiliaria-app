@@ -358,6 +358,48 @@ function computePunitoryBase({ rentAmount = 0, servicesTotal = 0, ivaAmount = 0,
 }
 
 /**
+ * Mes pagado ENTERO con un saldo a favor que se generó DESPUÉS del vencimiento (regla
+ * confirmada por el usuario 2026-12-21, caso Yocsina 1615: la transferencia del 17/12 pagó la
+ * deuda de Noviembre y el sobrante pagó Diciembre). El crédito no existía al vencer el mes: hay
+ * mora sobre el alquiler (sin pagos = sólo alquiler) desde el inicio hasta la fecha del pago que
+ * lo generó (`record.creditDate`). Esa mora la paga lo que sobra del crédito; si no alcanza, lo
+ * que falta sigue devengando compuesto desde esa fecha (mismo criterio que la rama "base agotada").
+ *
+ * Sólo meses sin recibos propios, cubiertos enteros por el crédito, desde Diciembre 2026: los
+ * meses anteriores no se recalculan solos (decisión del usuario: reparar sólo Yocsina dic-2026).
+ * @returns {null | { amount, days, unpaidFrozenPunitory, creditPaidPunitory, newPunitory, graceDate, fromDate, toDate }}
+ */
+const CREDITO_TARDIO_DESDE = 2026 * 12 + 12;
+const diaLocal = (d) => {
+  if (typeof d === 'string') return d.slice(0, 10);
+  const x = new Date(d);
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+};
+function moraPorCreditoTardio(record, contract, holidays, calculationDate, { txCount, punitoryBase, netOwed }) {
+  const credit = record.previousBalance || 0;
+  if (!record.creditDate || txCount > 0 || punitoryBase > 0 || credit <= 0) return null;
+  if (record.periodYear * 12 + record.periodMonth < CREDITO_TARDIO_DESDE) return null;
+  const creditDay = diaLocal(record.creditDate);
+  const calcDay = diaLocal(calculationDate);
+  const hasta = creditDay < calcDay ? creditDay : calcDay;
+  const m1 = calculatePunitoryV2(hasta, record.periodMonth, record.periodYear, record.rentAmount || 0,
+    contract.punitoryStartDay, contract.punitoryGraceDay, contract.punitoryPercent, holidays, null);
+  if (!(m1.amount > 0.005)) return null;
+  const sobra = Math.max(round2(credit - netOwed), 0);
+  const pagada = round2(Math.min(m1.amount, sobra));
+  const impaga = round2(m1.amount - pagada);
+  let nueva = { amount: 0 };
+  if (impaga > 0.005 && calcDay > creditDay) {
+    nueva = calculatePunitoryV2(calculationDate, record.periodMonth, record.periodYear, impaga,
+      contract.punitoryStartDay, contract.punitoryGraceDay, contract.punitoryPercent, holidays, new Date(record.creditDate));
+  }
+  return {
+    amount: round2(impaga + nueva.amount), days: m1.days, unpaidFrozenPunitory: impaga, creditPaidPunitory: pagada,
+    newPunitory: nueva.amount, graceDate: m1.graceDate || null, fromDate: m1.fromDate || null, toDate: m1.toDate || null,
+  };
+}
+
+/**
  * FUENTE ÚNICA DE VERDAD para el punitorio en vivo de un MonthlyRecord abierto.
  *
  * Centraliza las 4 implementaciones paralelas que existían en:
@@ -481,6 +523,13 @@ function computeLiveRecordPunitory(record, contract, holidays, {
       : Math.max(frozenPunitory - lastTxPunitoryPaid - creditPaidPunitory, 0);
 
     const lastPaymentDate = lastTx ? new Date(lastTx.paymentDate) : null;
+
+    const tardio = moraPorCreditoTardio(record, contract, holidays, calculationDate, {
+      txCount: txs.length,
+      punitoryBase,
+      netOwed: round2((record.rentAmount || 0) + servicesTotal + ivaForPunitory),
+    });
+    if (tardio) return tardio;
 
     if (punitoryBase > 0) {
       const liveResult = calculatePunitoryV2(

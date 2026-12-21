@@ -560,6 +560,33 @@ const attachCreditOrigin = async (records, month, year) => {
   }
 };
 
+/** Fecha del saldo a favor de cada contrato para (month, year): último pago del mes anterior más cercano con pagos. Sólo lectura. */
+const lastPaymentDateBefore = async (contractIds, month, year) => {
+  const out = new Map();
+  if (!contractIds.length) return out;
+  const txs = await prisma.paymentTransaction.findMany({
+    where: {
+      monthlyRecord: {
+        contractId: { in: contractIds },
+        OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lt: month } }],
+      },
+      paymentDate: { gte: new Date(year - 1, month - 1, 1) },
+    },
+    select: { paymentDate: true, monthlyRecord: { select: { contractId: true, periodMonth: true, periodYear: true } } },
+  });
+  // Igual que `runningCreditDate`: el último pago del mes ANTERIOR más cercano que tuvo pagos.
+  const mejor = new Map();
+  for (const t of txs) {
+    const c = t.monthlyRecord.contractId;
+    const k = t.monthlyRecord.periodYear * 12 + t.monthlyRecord.periodMonth;
+    const d = new Date(t.paymentDate);
+    const x = mejor.get(c);
+    if (!x || k > x.k || (k === x.k && d > x.d)) mejor.set(c, { k, d });
+  }
+  for (const [c, x] of mejor) out.set(c, x.d);
+  return out;
+};
+
 const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
   const month = parseInt(periodMonth);
   const year = parseInt(periodYear);
@@ -631,6 +658,10 @@ const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
       },
     },
   });
+  // Fecha del último pago de cada contrato ANTES de este mes: es cuando entró la plata del
+  // saldo a favor que recibe el mes (moraPorCreditoTardio). Misma regla que `_recalculateCore`
+  // (`runningCreditDate`), para que la pantalla y lo guardado den igual.
+  const creditDateByContract = await lastPaymentDateBefore(contractIds, month, year);
   const recordsByContractId = new Map();
   for (const r of existingRecords) {
     recordsByContractId.set(r.contractId, r);
@@ -1101,6 +1132,7 @@ const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
           rentAmount: effectiveRent,
           includeIva: effectiveIva,
           previousBalance: latestPrevBalance,
+          creditDate: creditDateByContract.get(contract.id) || null,
         };
         let punitoryOutsideConcepts;
         if (openDebtForRefresh) {
@@ -1218,7 +1250,10 @@ const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
       debtInfo, ivaAmount, livePunitoryAmount, livePunitoryDays, liveTotalDue, liveBalance,
       totalPunitoriosHistoricos, punitoriosAnteriores, punitoriosActuales,
       totalAbonado, totalHistorico, totalMes, balanceReal,
-    } = await computeRecordLiveFigures(record, contract, holidays, { debtPreloaded, isPostExpiry });
+    } = await computeRecordLiveFigures(
+      { ...record, creditDate: creditDateByContract.get(contract.id) || null },
+      contract, holidays, { debtPreloaded, isPostExpiry },
+    );
 
     records.push({
       ...record,
@@ -1728,6 +1763,9 @@ const _recalculateCore = async (recordIds, tx) => {
       servicesTotal,                          // recomputado desde services[] arriba
       amountPaid,                             // recomputado desde transactions[] arriba
       previousBalance: activePreviousBalance, // el rolling, no el persistido
+      // Fecha en que entró la plata del saldo a favor: un mes que el crédito pagó entero
+      // después del vencimiento tiene mora hasta ese día (moraPorCreditoTardio, caso Yocsina dic-2026).
+      creditDate: activeCreditDate,
     };
 
     // Con Deuda asociada, el punitorio IMPAGO lo define la Deuda (fuente única, la misma
