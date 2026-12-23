@@ -1,6 +1,7 @@
 // Transaction History Modal - View and void/delete payment transactions
 import { useState } from 'react'
 import { usePaymentTransactions } from '../hooks/usePaymentTransactions'
+import { totalPaid } from '../utils/recordHistory'
 import Modal from './ui/Modal'
 import Button from './ui/Button'
 import {
@@ -21,20 +22,13 @@ const methodLabels = {
   TRANSFERENCIA: 'Transferencia',
 }
 
-export default function TransactionHistoryModal({ record, groupId, onClose }) {
+// `record`: foto de cuando se abrió (inquilino, propiedad, período). `liveRecord`: el registro
+// actual de la grilla, para los montos; null si un filtro lo sacó de la grilla.
+export default function TransactionHistoryModal({ record, liveRecord, groupId, onClose }) {
   const [confirmDelete, setConfirmDelete] = useState(null)
 
   const { transactions, isLoading, deleteTransaction, isDeleting } =
-    usePaymentTransactions(groupId, {
-      contractId: record?.contract?.id,
-      month: record?.periodMonth,
-      year: record?.periodYear,
-    })
-
-  // Filter only transactions for this specific monthly record
-  const recordTransactions = (transactions || []).filter(
-    (t) => t.monthlyRecordId === record?.id
-  )
+    usePaymentTransactions(groupId, { monthlyRecordId: record?.id })
 
   const handleDelete = (txId) => {
     deleteTransaction(txId)
@@ -71,8 +65,12 @@ export default function TransactionHistoryModal({ record, groupId, onClose }) {
             </div>
           </div>
           <div className="flex justify-between mt-2 pt-2 border-t border-base-300">
-            <span>Total adeudado: <strong>{formatCurrency(record?.totalHistorico ?? record?.liveTotalDue ?? record?.totalDue)}</strong></span>
-            <span>Abonado: <strong className="text-success">{formatCurrency(record?.amountPaid)}</strong></span>
+            {liveRecord && (
+              <span>Total adeudado: <strong>{formatCurrency(liveRecord.totalHistorico ?? liveRecord.liveTotalDue ?? liveRecord.totalDue)}</strong></span>
+            )}
+            {!isLoading && (
+              <span>Abonado: <strong className="text-success">{formatCurrency(totalPaid(transactions))}</strong></span>
+            )}
           </div>
         </div>
 
@@ -81,14 +79,14 @@ export default function TransactionHistoryModal({ record, groupId, onClose }) {
           <div className="flex justify-center py-8">
             <span className="loading loading-spinner loading-md"></span>
           </div>
-        ) : recordTransactions.length === 0 ? (
+        ) : transactions.length === 0 ? (
           <div className="text-center py-8 text-base-content/50">
             <ClockIcon className="w-8 h-8 mx-auto mb-2 opacity-30" />
             <p>No hay pagos registrados para este período</p>
           </div>
         ) : (
           <div className="space-y-3">
-            {recordTransactions.map((tx, idx) => (
+            {transactions.map((tx, idx) => (
               <div
                 key={tx.id}
                 className="border border-base-300 rounded-lg overflow-hidden"
@@ -200,7 +198,7 @@ export default function TransactionHistoryModal({ record, groupId, onClose }) {
         )}
 
         {/* Warning */}
-        {recordTransactions.length > 0 && (
+        {transactions.length > 0 && (
           <div className="flex items-start gap-2 text-xs text-warning bg-warning/10 rounded-lg p-3">
             <ExclamationTriangleIcon className="w-4 h-4 flex-shrink-0 mt-0.5" />
             <div>

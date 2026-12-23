@@ -102,9 +102,10 @@ const getPunitoryPreview = async (req, res, next) => {
 const getTransactions = async (req, res, next) => {
   try {
     const { groupId } = req.params;
-    const { contractId, month, year, paymentMethod, tenantId, categoryId, search, limit, offset } = req.query;
+    const { monthlyRecordId, contractId, month, year, paymentMethod, tenantId, categoryId, search, limit, offset } = req.query;
 
     const result = await getPaymentHistory(groupId, {
+      monthlyRecordId,
       contractId,
       month,
       year,

@@ -117,14 +117,10 @@ test('C-05: deleteTransaction NO debe tragar el error de cancelDebtPayment (regl
 
   try {
     // Dos pagos secuenciales sobre la deuda (no la saldan, ambos quedan como DebtPayment).
-    const { payment: firstDebtPayment } = await payDebt(debt.id, 50000, '2026-01-10', 'EFECTIVO', 'primer pago');
+    const { transaction: firstTransaction } = await payDebt(debt.id, 50000, '2026-01-10', 'EFECTIVO', 'primer pago');
     await payDebt(debt.id, 50000, '2026-01-15', 'EFECTIVO', 'segundo pago');
 
     // La PaymentTransaction del PRIMER pago: NO es el último → la regla LIFO debe bloquearlo.
-    const firstTransaction = await prisma.paymentTransaction.findFirst({
-      where: { monthlyRecordId: debt.monthlyRecordId, amount: 50000, paymentDate: firstDebtPayment.paymentDate },
-      orderBy: { createdAt: 'asc' },
-    });
     assert.ok(firstTransaction, 'debe existir la transacción del primer pago');
 
     const beforeDebt = await prisma.debt.findUnique({ where: { id: debt.id } });
@@ -160,12 +156,8 @@ test('C-05: deleteTransaction SÍ debe revertir ambos libros cuando es el últim
 
   try {
     const { payment: firstDebtPayment } = await payDebt(debt.id, 50000, '2026-01-10', 'EFECTIVO', 'primer pago');
-    const { payment: lastDebtPayment } = await payDebt(debt.id, 50000, '2026-01-15', 'EFECTIVO', 'segundo pago');
+    const { transaction: lastTransaction } = await payDebt(debt.id, 50000, '2026-01-15', 'EFECTIVO', 'segundo pago');
 
-    const lastTransaction = await prisma.paymentTransaction.findFirst({
-      where: { monthlyRecordId: debt.monthlyRecordId, amount: 50000, paymentDate: lastDebtPayment.paymentDate },
-      orderBy: { createdAt: 'desc' },
-    });
     assert.ok(lastTransaction, 'debe existir la transacción del último pago');
 
     const deleted = await deleteTransaction(group.id, lastTransaction.id);

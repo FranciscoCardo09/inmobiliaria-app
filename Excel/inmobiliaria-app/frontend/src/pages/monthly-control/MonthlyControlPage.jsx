@@ -14,6 +14,7 @@ import { LoadingPage } from '../../components/ui/Loading'
 import EmptyState from '../../components/ui/EmptyState'
 import PaymentRegistrationModal from '../../components/PaymentRegistrationModal'
 import TransactionHistoryModal from '../../components/TransactionHistoryModal'
+import { findLiveRecord } from '../../utils/recordHistory'
 import DebtPaymentModal from '../../components/DebtPaymentModal'
 import CloseMonthWizard from './CloseMonthWizard'
 import BatchServiceModal from './BatchServiceModal'
@@ -672,6 +673,7 @@ export default function MonthlyControlPage() {
       {txHistoryModal.open && (
         <TransactionHistoryModal
           record={txHistoryModal.record}
+          liveRecord={findLiveRecord(allRecords, txHistoryModal.record)}
           groupId={currentGroupId}
           onClose={() => setTxHistoryModal({ open: false, record: null })}
         />

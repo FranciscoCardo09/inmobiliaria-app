@@ -7,6 +7,7 @@ export const usePaymentTransactions = (groupId, filters = {}) => {
   const queryClient = useQueryClient()
 
   const params = new URLSearchParams()
+  if (filters.monthlyRecordId) params.append('monthlyRecordId', filters.monthlyRecordId)
   if (filters.contractId) params.append('contractId', filters.contractId)
   if (filters.month) params.append('month', filters.month)
   if (filters.year) params.append('year', filters.year)

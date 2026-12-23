@@ -645,7 +645,7 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
  * Get payment history with filters
  */
 const getPaymentHistory = async (groupId, filters = {}) => {
-  const { contractId, month, year, paymentMethod, tenantId, categoryId, search, limit, offset = 0 } = filters;
+  const { monthlyRecordId, contractId, month, year, paymentMethod, tenantId, categoryId, search, limit, offset = 0 } = filters;
 
   const where = { groupId };
 
@@ -653,7 +653,13 @@ const getPaymentHistory = async (groupId, filters = {}) => {
   // usuario). La Liquidación difiere sólo en los pagos adelantados, que pasan al mes que pagan
   // (`mesLiquidacion`, 2026-12-16); acá siguen por fecha para cuadrar caja. Antes filtraba por el mes
   // al que se imputaba el pago: un pago de marzo de una deuda de enero aparecía en enero.
-  if (month && year) {
+  //
+  // Con `monthlyRecordId` (Historial de Pagos de un mes en Control Mensual) van TODOS los pagos de
+  // ese mes, sin importar cuándo se hicieron: por fecha, el pago del 14/12 de Noviembre no se
+  // listaba ni se podía anular desde ahí (caso Azpeitia nov-2026).
+  if (monthlyRecordId) {
+    where.monthlyRecordId = monthlyRecordId;
+  } else if (month && year) {
     const { monthRange } = require('./liquidacionPorFecha');
     where.paymentDate = monthRange(parseInt(month), parseInt(year));
   } else if (year) {
@@ -682,7 +688,7 @@ const getPaymentHistory = async (groupId, filters = {}) => {
 
   // Sin tope cuando se pide un mes (antes cortaba en 50 y el "Total cobrado" de la pantalla
   // sumaba sólo esas 50 filas). Con `limit` explícito se pagina como siempre.
-  const take = limit != null ? parseInt(limit) : (month && year ? undefined : 50);
+  const take = limit != null ? parseInt(limit) : (monthlyRecordId || (month && year) ? undefined : 50);
   const [transactions, total, sum] = await Promise.all([
     prisma.paymentTransaction.findMany({
       where,
