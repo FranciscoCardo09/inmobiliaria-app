@@ -189,11 +189,11 @@ const detalleMesViejo = (pago, deuda, C) => {
     for (const l of rebajas) out.push({ k: 'line', ind: true, text: textoConcepto(l, mes), amount: l.importe, color: C.green });
     out.push({ k: 'subTotal', text: 'TOTAL A PAGAR', amount: suma(lineas) });
   }
-  const estado = yaPagado <= 0.005 ? 'No pagó' : debe > 0.005 ? 'Pagó una parte' : 'Pagó completo';
+  const estado = yaPagado <= 0.005 ? 'No pagó' : debe > 0.005 ? 'Pago parcial' : 'Pago completo';
   const tono = yaPagado <= 0.005 ? { color: C.red, bg: C.redBg } : debe > 0.005 ? { color: C.amber, bg: C.amberBg } : { color: C.green, bg: C.greenBg };
   out.push({ k: 'bandaChica', text: 'YA PAGADO', nota: estado, amount: yaPagado, ...tono });
   if (debe > 0.005) out.push({ k: 'falta', ind: true, text: `DEBE ${mes.periodLabel.toUpperCase()}`, amount: debe });
-  if ((pago?.saldoAFavorGenerado || 0) > 0.005) out.push({ k: 'aFavor', ind: true, text: 'Pagó de más: le queda a favor', amount: pago.saldoAFavorGenerado });
+  if ((pago?.saldoAFavorGenerado || 0) > 0.005) out.push({ k: 'aFavor', ind: true, text: 'Saldo a favor:', amount: pago.saldoAFavorGenerado });
   return out;
 };
 
@@ -225,12 +225,12 @@ const tarjetaContrato = (row, P) => {
       for (const l of t.rebajas) items.push({ k: 'line', text: l.concepto, amount: l.importe, color: C.green });
       items.push({ k: 'total', text: 'TOTAL A PAGAR', amount: t.aPagar });
     }
-    const nota = { COMPLETO: 'Pagó completo', PARCIAL: 'Pagó una parte', SIN_PAGAR: 'No pagó' }[t.estado];
+    const nota = { COMPLETO: 'Pago completo', PARCIAL: 'Pago parcial', SIN_PAGAR: 'No pagó' }[t.estado];
     const tono = { COMPLETO: VERDE, PARCIAL: AMBAR, SIN_PAGAR: ROJIZO }[t.estado];
     items.push({ k: 'banda', text: 'COBRADO NETO', nota, amount: t.cobrado, ...tono });
     if (t.despues > 0.005) items.push({ k: 'aFavor', text: 'Pagado en meses siguientes', amount: t.despues, color: C.dark });
     if (t.falta > 0.005) items.push({ k: 'falta', text: 'FALTA PAGAR', amount: t.falta });
-    if (t.aFavor > 0.005) items.push({ k: 'aFavor', text: 'Pagó de más: le queda a favor', amount: t.aFavor });
+    if (t.aFavor > 0.005) items.push({ k: 'aFavor', text: 'Saldo a favor:', amount: t.aFavor });
   }
   // Deudas acumuladas: todo mes anterior que debe o que se pagó en el mes del reporte, en orden.
   const ym = (x) => x.periodYear * 12 + x.periodMonth;
