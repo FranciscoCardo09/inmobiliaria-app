@@ -85,6 +85,8 @@ const getPunitoryPreview = async (req, res, next) => {
       lastPaymentAmount: result.lastPaymentAmount,
       amountPaid: result.amountPaid,
       punitoryPaidSoFar: result.punitoryPaidSoFar,
+      punitoryPaidWithCredit: result.punitoryPaidWithCredit,
+      lateCreditDate: result.lateCreditDate ? result.lateCreditDate.toISOString() : null,
       recordStatus: result.status,
     });
   } catch (error) {

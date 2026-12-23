@@ -1,5 +1,6 @@
 // Payment Transaction Service - Register and manage payment transactions
-const { calculatePunitoryV2, getHolidaysForYear, round2, computePunitoryBase, computeLiveRecordPunitory, creditPaidFrozenPunitory } = require('../utils/punitory');
+const { previousRecordCreditDate } = require('./creditDate');
+const { calculatePunitoryV2, getHolidaysForYear, round2, computePunitoryBase, computeLiveRecordPunitory, creditPaidFrozenPunitory, storedCreditPaidPunitory } = require('../utils/punitory');
 const { formatServiceLabel } = require('../utils/serviceLabel');
 const { computeCoverage, applyCascade } = require('../utils/paymentCoverage');
 const { sumPunitoryConcepts } = require('../utils/helpers');
@@ -234,9 +235,11 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   // (auditoría 2026-10-20, Falco Sánchez nov: −$76.302).
   const priorTxs = await tx.paymentTransaction.findMany({
     where: { monthlyRecordId },
-    select: { amount: true, punitoryForgiven: true, concepts: { select: { type: true, amount: true } } },
+    select: { amount: true, punitoryForgiven: true, punitoryPaidByCredit: true, concepts: { select: { type: true, amount: true } } },
   });
   const priorPunitoryPaid = sumPunitoryConcepts(priorTxs);
+  // Mora que el saldo a favor ya pagó en el primer pago: ese crédito no cubre cargos.
+  const priorCreditPaid = storedCreditPaidPunitory(priorTxs);
   // Lo ya cobrado sale de los RECIBOS, no de `record.amountPaid` (campo derivado que puede
   // estar viejo: caso Dávila jun-2026, un pago completo quedó casi todo como SOBREPAGO).
   const amountPaidSoFar = round2(priorTxs.reduce((s, t) => s + (t.amount || 0), 0));
@@ -262,7 +265,7 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
     servicesTotal,
     ivaAmount: ivaForPunitory,
     amountPaid: cashOnChargesSoFar,
-    appliedCredit: prevBalance,
+    appliedCredit: Math.max(prevBalance - (priorCreditPaid || 0), 0),
   });
 
   // Get last payment date for this record (if partial payment was made).
@@ -290,7 +293,7 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   // La mora que el saldo a favor ya pagó en el primer pago tampoco está impaga (caso
   // Yocsina, ver `creditPaidFrozenPunitory`).
   const txCount = await tx.paymentTransaction.count({ where: { monthlyRecordId } });
-  const creditPaidPunitory = creditPaidFrozenPunitory({
+  const creditPaidPunitory = priorCreditPaid !== null ? 0 : creditPaidFrozenPunitory({
     txCount,
     frozenPunitory,
     lastTxPunitoryPaid,
@@ -300,7 +303,7 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
     servicesTotal,
     ivaAmount: ivaForPunitory,
   });
-  const unpaidFrozenPunitory = (lastTransaction?.punitoryForgiven || record.isPostExpiry)
+  let unpaidFrozenPunitory = (lastTransaction?.punitoryForgiven || record.isPostExpiry)
     ? 0
     : Math.max(frozenPunitory - lastTxPunitoryPaid - creditPaidPunitory, 0);
 
@@ -317,7 +320,7 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   // como SOBREPAGO ("a favor") en vez de PUNITORIOS, generando un saldo a
   // favor falso (caso C07_multi_same_month).
   const punitoryCalcBase = unpaidRentForPunitory > 0 ? unpaidRentForPunitory : unpaidFrozenPunitory;
-  const punitory = punitoryCalcBase > 0
+  let punitory = punitoryCalcBase > 0
     ? calculatePunitoryV2(
         paymentDate,
         record.periodMonth,
@@ -330,6 +333,22 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
         lastTransaction?.paymentDate || null
       )
     : { amount: 0, days: 0 };
+
+  // Primer pago de un mes con saldo a favor TARDÍO: la mora sale de la misma función que muestra
+  // Control Mensual y el modal (caso Airaldi, dic-2026: acá daba $0, el pago de la mora se
+  // guardaba como SOBREPAGO y Enero heredaba $109.189 que no existían).
+  let punitoryPaidByCredit = null;
+  if (priorTxs.length === 0 && prevBalance > 0) {
+    const live = computeLiveRecordPunitory(
+      { ...record, transactions: [], amountPaid: 0, creditDate: await previousRecordCreditDate(record, tx) },
+      contract, holidays, { isFullyPaid: false, calculationDate: paymentDate },
+    );
+    if (live.creditoTardio) {
+      punitoryPaidByCredit = live.creditPaidPunitory;
+      unpaidFrozenPunitory = live.unpaidFrozenPunitory;
+      punitory = { amount: live.newPunitory, days: live.days };
+    }
+  }
 
   const punitoryAmount = forgivePunitorios ? 0 : round2(unpaidFrozenPunitory + punitory.amount);
 
@@ -354,7 +373,7 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
   const rem = coverage.remaining;
   // El saldo a favor del mes anterior es plata del PRIMER pago (regla Biassi): cubre en el
   // mismo orden, sin la mora que ya pagó el crédito (`creditPaidPunitory`).
-  applyCascade(rem, round2(Math.max(prevBalance - creditPaidPunitory, 0)));
+  applyCascade(rem, round2(Math.max(prevBalance - creditPaidPunitory - (priorCreditPaid || 0) - (punitoryPaidByCredit || 0), 0)));
   const remainingServicesOwed = round2(rem.services.reduce((acc, x) => acc + x.amount, 0));
   const remainingRentOwed = rem.rent;
   const remainingIvaOwed = rem.iva;
@@ -494,6 +513,7 @@ const registerPaymentCore = async (tx, { groupId, monthlyRecordId, record, contr
       paymentMethod,
       punitoryAmount,
       punitoryForgiven: forgivePunitorios,
+      punitoryPaidByCredit,
       receiptGenerated: !!receiptNumber,
       receiptNumber,
       observations,
@@ -549,7 +569,7 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
   const record = await prisma.monthlyRecord.findUnique({
     where: { id: monthlyRecordId },
     select: {
-      id: true, groupId: true, periodMonth: true, periodYear: true, rentAmount: true,
+      id: true, groupId: true, contractId: true, monthNumber: true, periodMonth: true, periodYear: true, rentAmount: true,
       servicesTotal: true, previousBalance: true, amountPaid: true,
       punitoryAmount: true, punitoryDays: true, status: true, includeIva: true,
       isPostExpiry: true,
@@ -567,6 +587,7 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
           paymentDate: true,
           amount: true,
           punitoryForgiven: true,
+          punitoryPaidByCredit: true,
           concepts: { select: { type: true, amount: true } },
         },
       },
@@ -602,13 +623,15 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
     servicesTotal,
     ivaAmount: ivaForPunitory,
     amountPaid: Math.max(amountPaid - sumPunitoryConcepts(record.transactions || []), 0),
-    appliedCredit: prevBalance,
+    appliedCredit: Math.max(prevBalance - (storedCreditPaidPunitory(record.transactions) || 0), 0),
   });
 
   // FUENTE ÚNICA: computeLiveRecordPunitory espera transactions ordenadas asc (último al final).
   // La query ordena desc ([0] = más reciente), así que invertimos una copia para la función.
   const txsAsc = [...record.transactions].reverse();
-  const recordForPreview = { ...record, transactions: txsAsc };
+  // `creditDate`: igual que Control Mensual; sin ella el saldo a favor parecía estar desde el día 1.
+  const creditDate = txsAsc.length === 0 && prevBalance > 0 ? await previousRecordCreditDate(record) : null;
+  const recordForPreview = { ...record, transactions: txsAsc, creditDate };
   const livePun = computeLiveRecordPunitory(recordForPreview, record.contract, holidays, {
     isFullyPaid: record.status === 'COMPLETE',
     calculationDate: paymentDate, // fecha de PAGO elegida en el formulario (no "hoy")
@@ -623,7 +646,9 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
     toDate: livePun.toDate || null,
     newPunitory: livePun.newPunitory,
     accumulatedPunitory: livePun.unpaidFrozenPunitory,
-    amount: livePun.amount,
+    // Lo ADEUDADO. `livePun.amount` devuelve la mora ya cobrada cuando no queda nada impago: sumada
+    // a `punitoryPaidSoFar`, el modal volvía a pedirla (mes pagado al que se le agrega un servicio).
+    amount: record.status === 'COMPLETE' ? 0 : round2((livePun.unpaidFrozenPunitory || 0) + (livePun.newPunitory || 0)),
     baseRent: record.rentAmount,
     unpaidRent,
     unpaidRentForPunitory,
@@ -637,6 +662,9 @@ const calculatePunitoryPreview = async (monthlyRecordId, paymentDate, groupId = 
     // la necesita para proponer el monto: `amountPaid` la incluye, y restarla como si hubiera
     // pagado cargos proponía de menos justo ese monto (auditoría 2026-10-20).
     punitoryPaidSoFar: round2(sumPunitoryConcepts(record.transactions || []) + (livePun.creditPaidPunitory || 0)),
+    // La parte que pagó el saldo a favor, y el día en que entró si fue después del vencimiento.
+    punitoryPaidWithCredit: livePun.creditPaidPunitory || 0,
+    lateCreditDate: livePun.creditoTardio ? creditDate : null,
     status: record.status,
   };
 };

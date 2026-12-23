@@ -264,6 +264,9 @@ export default function BulkDebtPaymentModal({ debts, groupId, currentRecord = n
                       className={!forgivePunitorios ? 'text-error' : ''}
                     />
                   )}
+                  {row.punitoryPaidWithCredit > 0 && (
+                    <ConceptRow label="Punitorios pagados con saldo a favor" value={row.punitoryPaidWithCredit} />
+                  )}
                   {row.type === 'RECORD' && row.previousBalance > 0 && (
                     <ConceptRow label="A favor anterior" value={-row.previousBalance} className="text-info" />
                   )}

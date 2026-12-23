@@ -607,6 +607,9 @@ model PaymentTransaction {
   // Punitorios de esta transacción
   punitoryAmount    Float    @default(0) @map("punitory_amount")
   punitoryForgiven  Boolean  @default(false) @map("punitory_forgiven")
+  // Mora del mes que pagó el SALDO A FAVOR que entró después del vencimiento (no tiene concepto
+  // PUNITORIOS). La guarda el primer pago del mes; null = no hubo (o recibo anterior a dic-2026).
+  punitoryPaidByCredit Float? @map("punitory_paid_by_credit")
 
   // Recibo
   receiptGenerated  Boolean  @default(false) @map("receipt_generated")
@@ -687,6 +690,9 @@ model Debt {
   previousRecordPayment  Float     @default(0) @map("previous_record_payment") // Cuánto pagó del MonthlyRecord antes de cerrar
   appliedCredit          Float     @default(0) @map("applied_credit") // Saldo a favor del mes anterior, aplicado al TOTAL (no a la base de punitorios)
   accumulatedPunitory    Float     @default(0) @map("accumulated_punitory")
+  // El saldo a favor tardío cubrió alquiler y servicios antes del cierre: cuenta como pago, el
+  // ancla (punitoryStartDate) es el día en que entró y la mora corre sólo sobre la mora impaga.
+  creditCoveredCharges   Boolean   @default(false) @map("credit_covered_charges")
 
   currentTotal           Float     @map("current_total")            // unpaidRentAmount + punitorios - pagos
   amountPaid             Float     @default(0) @map("amount_paid")  // Pagos de la deuda (después de crearla)

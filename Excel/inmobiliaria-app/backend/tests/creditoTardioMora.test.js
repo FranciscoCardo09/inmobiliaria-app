@@ -62,3 +62,34 @@ test('un mes con recibos propios sigue la regla de siempre', () => {
   const r = computeLiveRecordPunitory({ ...conRecibo, creditDate: new Date('2026-12-17T12:00:00Z') }, CONTRACT, [], opts);
   assert.strictEqual(r.creditPaidPunitory || 0, 0);
 });
+
+test('crédito tardío que cubre una parte: mora completa hasta ese día, después sólo sobre lo que falta', () => {
+  const parcial = { ...DIC, servicesTotal: 0, previousBalance: 600000, creditDate: new Date('2026-12-17T12:00:00Z') };
+  const r = computeLiveRecordPunitory(parcial, CONTRACT, [], opts);
+  // 112.200 al 17/12 + 500.000 × 0,6% × 5 días (17 al 21, ambos inclusive)
+  assert.strictEqual(r.amount, 127200);
+  assert.strictEqual(r.creditPaidPunitory, 0);
+});
+
+test('no hay salto entre cubrir todo el alquiler y cubrirlo menos $300', () => {
+  const at = (previousBalance) => computeLiveRecordPunitory(
+    { ...DIC, servicesTotal: 0, previousBalance, creditDate: new Date('2026-12-17T12:00:00Z') }, CONTRACT, [], opts).amount;
+  assert.ok(Math.abs(at(1100000) - at(1099700)) < 4000, `${at(1100000)} vs ${at(1099700)}`);
+});
+
+test('un crédito mínimo nunca encarece el mes respecto de no tener crédito', () => {
+  const con = computeLiveRecordPunitory({ ...DIC, servicesTotal: 0, previousBalance: 50, creditDate: new Date('2026-12-17T12:00:00Z') }, CONTRACT, [], opts);
+  const sin = computeLiveRecordPunitory({ ...DIC, servicesTotal: 0, previousBalance: 0 }, CONTRACT, [], opts);
+  assert.strictEqual(con.amount, sin.amount);
+});
+
+test('la mora que pagó el crédito, guardada en el recibo, sigue en el bruto aunque haya varios pagos', () => {
+  const tx = (amount, punitoryAmount, punitoryPaidByCredit) => ({
+    amount, punitoryAmount, punitoryPaidByCredit, paymentDate: new Date('2026-12-21T12:00:00Z'), concepts: [{ type: 'PUNITORIOS', amount }],
+  });
+  const rec = { ...DIC, previousBalance: 1139647 + 50000, amountPaid: 62200, punitoryAmount: 32200, transactions: [tx(30000, 62200, 50000), tx(32200, 32200, null)] };
+  const { sumPunitoryConcepts } = require('../src/utils/helpers');
+  const g = computeGrossRecordPunitory(rec, CONTRACT, [], { ...opts, sumPunitoryConceptsFn: sumPunitoryConcepts });
+  assert.strictEqual(g.amount, 112200);
+  assert.strictEqual(g.unpaid, 0);
+});

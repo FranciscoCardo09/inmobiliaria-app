@@ -1,5 +1,9 @@
 // Debt Service - Gestión de deudas con punitorios acumulados
-const { calculatePunitoryV2, getHolidaysForYear, round2, computePunitoryBase } = require('../utils/punitory');
+const {
+  calculatePunitoryV2, getHolidaysForYear, round2, computePunitoryBase, computeLiveRecordPunitory,
+  storedCreditPaidPunitory, CREDITO_TARDIO_DESDE, diaLocal,
+} = require('../utils/punitory');
+const { previousRecordCreditDate } = require('./creditDate');
 const { MONTH_NAMES } = require('../utils/constants');
 const { sumPunitoryConcepts } = require('../utils/helpers');
 // A-25: "hoy" del negocio en ART, TZ-inmune (ver dateUtils.js). El servidor
@@ -194,9 +198,57 @@ const debtNetAtAnchor = (debt) => round2(
  * Invariante: una deuda saldada al ancla no devenga mora en vivo, no bloquea el orden
  * cronológico y `syncDebtAppliedCreditFromRecord` la cierra como PAID.
  */
-const isDebtSettledAtAnchor = (debt) => {
-  const hasPayment = (debt.amountPaid || 0) > 0 || (debt.previousRecordPayment || 0) > 0;
-  return hasPayment && debtNetAtAnchor(debt) <= 1;
+const isDebtSettledAtAnchor = (debt) => debtHasPayment(debt) && debtNetAtAnchor(debt) <= 1;
+
+/**
+ * ¿El saldo a favor tardío sigue cubriendo alquiler y servicios de esta Deuda? (regla confirmada
+ * 2026-12-23, caso Airaldi: pasa a Deuda sólo la mora impaga y la mora corre sólo sobre ella).
+ */
+const creditCoversCharges = (debt) => !!debt.creditCoveredCharges
+  && (debt.appliedCredit || 0) + (debt.amountPaid || 0)
+    >= (debt.unpaidRentAmount || 0) + (debt.unpaidServicesAmount || 0) - 1;
+
+/**
+ * ¿Hubo algún pago? Decide si `accumulatedPunitory` se suma al tramo vivo (ancla = ese pago) o si
+ * está contenido en él (ancla = día 1). El saldo a favor que cubrió los cargos cuenta como pago.
+ */
+function debtHasPayment(debt) {
+  return (debt.amountPaid || 0) > 0 || (debt.previousRecordPayment || 0) > 0 || creditCoversCharges(debt);
+}
+
+/** Una Deuda que nació cubierta por el crédito y lo perdió vuelve a ser un mes impago normal. */
+const creditLostReset = (debt) => (
+  debt.creditCoveredCharges && !creditCoversCharges(debt) && !debtHasPayment(debt)
+    ? { creditCoveredCharges: false, punitoryStartDate: new Date(debt.periodYear, debt.periodMonth - 1, 1) }
+    : {}
+);
+
+/**
+ * Ancla de un mes con saldo a favor tardío (`moraPorCreditoTardio`) al pasar a Deuda, o null.
+ *  - Sin pagos y con los cargos cubiertos: mora bruta hasta el día en que entró el crédito, y ese
+ *    día como ancla.
+ *  - Con pagos: la mora que pagó el crédito (guardada en el recibo), que el congelado no incluye.
+ */
+const lateCreditAnchor = async (record, transactions, contract, db = prisma) => {
+  if (transactions.length) {
+    const stored = storedCreditPaidPunitory(transactions);
+    return stored === null ? null : { paidByCredit: stored };
+  }
+  const credit = record.previousBalance || 0;
+  const charges = (record.rentAmount || 0) + (record.servicesTotal || 0) + (record.ivaAmount || 0);
+  if (credit <= 0 || credit < charges - 1) return null;
+  if (record.periodYear * 12 + record.periodMonth < CREDITO_TARDIO_DESDE) return null;
+  const creditDate = await previousRecordCreditDate(record, db);
+  if (!creditDate) return null;
+  const today = getTodayLocalString();
+  const creditDay = diaLocal(creditDate);
+  const live = computeLiveRecordPunitory(
+    { ...record, transactions: [], amountPaid: 0, creditDate }, contract,
+    await getHolidaysForYear(record.periodYear),
+    { isFullyPaid: false, calculationDate: creditDay > today ? creditDay : today },
+  );
+  if (!live.creditoTardio) return null;
+  return { punitory: round2(live.creditPaidPunitory + live.unpaidFrozenPunitory), startDate: creditDate };
 };
 
 /**
@@ -254,8 +306,13 @@ const computeDebtDraft = async (monthlyRecord, contract) => {
   // `accumulatedPunitory` cuando `previousRecordPayment > 0` sin advertir que ese campo ya
   // traía el tramo solapado adentro.
   const anchorIsPayment = !!(monthlyRecord.transactions && monthlyRecord.transactions.length > 0);
+  const lateCredit = await lateCreditAnchor(monthlyRecord, sortedTxs, contract);
 
-  if (!anchorIsPayment && monthlyRecord.status !== 'COMPLETE' && !monthlyRecord.punitoryForgiven) {
+  if (lateCredit) {
+    currentPunitoryAmount = anchorIsPayment
+      ? round2(currentPunitoryAmount + lateCredit.paidByCredit)
+      : lateCredit.punitory;
+  } else if (!anchorIsPayment && monthlyRecord.status !== 'COMPLETE' && !monthlyRecord.punitoryForgiven) {
     try {
       // Base ÚNICA de punitorios (A-03, utils/punitory.js#computePunitoryBase). La
       // bonificación (servicesTotal negativo) no la reduce (clamp a >=0), mismo criterio
@@ -330,7 +387,7 @@ const computeDebtDraft = async (monthlyRecord, contract) => {
 
   return {
     monthlyRecord, unpaidRent, unpaidPunitory, unpaidServices, totalOriginal, totalUnpaid,
-    appliedCredit, netUnpaid, anchorIsPayment,
+    appliedCredit, netUnpaid, anchorIsPayment, lateCredit,
   };
 };
 
@@ -345,7 +402,7 @@ const computeDebtDraft = async (monthlyRecord, contract) => {
 const buildDebtData = (draft, contract) => {
   const {
     monthlyRecord, unpaidRent, unpaidPunitory, unpaidServices, totalOriginal, appliedCredit,
-    netUnpaid, anchorIsPayment,
+    netUnpaid, anchorIsPayment, lateCredit,
   } = draft;
 
   // Si no queda nada impago (ni alquiler ni punitorios), o queda menos de $1 por decimales, no crear deuda
@@ -364,6 +421,9 @@ const buildDebtData = (draft, contract) => {
     // Si hubo pagos parciales en el MonthlyRecord, punitorios desde el último pago
     const lastTx = monthlyRecord.transactions[monthlyRecord.transactions.length - 1];
     punitoryStartDate = new Date(lastTx.paymentDate);
+  } else if (lateCredit) {
+    // El saldo a favor cubrió los cargos: cuenta como pago, el día en que entró.
+    punitoryStartDate = new Date(lateCredit.startDate);
   } else {
     // No hubo pagos: punitorios desde día 1 del mes del período
     punitoryStartDate = new Date(monthlyRecord.periodYear, monthlyRecord.periodMonth - 1, 1);
@@ -398,6 +458,7 @@ const buildDebtData = (draft, contract) => {
     amountPaid: initialDebtPaid, // Siempre 0 al crear (pagos de la deuda)
     punitoryPercent: contract.punitoryPercent,
     punitoryStartDate,
+    creditCoveredCharges: !!lateCredit,
     lastPaymentDate: null, // No hay pagos aún en la deuda
     status: initialStatus, // Siempre OPEN al crear
   };
@@ -630,7 +691,9 @@ const calculateDebtPunitory = async (debt, paymentDate = getTodayLocalString(), 
     }
   }
   const totalBase = round2(unpaidRentAmount + unpaidServicesAmount);
-  const remainingBase = round2(Math.max(totalBase - debt.amountPaid, 0));
+  // Con los cargos cubiertos por el saldo a favor tardío no queda base: sólo mora impaga.
+  const debtNow = { ...debt, unpaidRentAmount, unpaidServicesAmount };
+  const remainingBase = creditCoversCharges(debtNow) ? 0 : round2(Math.max(totalBase - debt.amountPaid, 0));
 
   // Deuda saldada al ancla (ver `isDebtSettledAtAnchor`): el crédito y los pagos ya cubren todo lo
   // adeudado, así que no queda base sobre la cual correr mora. Sin este corte, la rama
@@ -645,7 +708,7 @@ const calculateDebtPunitory = async (debt, paymentDate = getTodayLocalString(), 
   //    ni de la deuda → amountPaid): los punitorios van SOLO sobre el alquiler.
   //  - Si hubo algún pago: van sobre el saldo restante = (alquiler + servicios) - pagos.
   // (unpaidServicesAmount = servicios + IVA impagos; ya viene neto de descuentos.)
-  const hasPayment = (debt.amountPaid || 0) > 0 || (debt.previousRecordPayment || 0) > 0;
+  const hasPayment = debtHasPayment(debtNow);
   const punitoryBase = hasPayment
     ? remainingBase
     : round2(Math.max(unpaidRentAmount - (debt.amountPaid || 0), 0));
@@ -763,7 +826,7 @@ const calculateDebtPunitory = async (debt, paymentDate = getTodayLocalString(), 
   }
 
   // Hay saldo base pendiente: calcular punitorios sobre punitoryBase
-  const punitoryStartDate = new Date(debt.punitoryStartDate);
+  const punitoryStartDate = new Date(creditLostReset(debtNow).punitoryStartDate || debt.punitoryStartDate);
   let effectiveLastPaymentDate;
 
   if (debt.lastPaymentDate) {
@@ -1021,7 +1084,10 @@ const payDebt = async (debtId, amount, paymentDate, paymentMethod = 'EFECTIVO', 
     // crédito). Lo que sobre es pago en exceso → saldo a favor del próximo mes (NO inflar
     // punitorios, porque eso inflaría el totalDue del MonthlyRecord en el recálculo y
     // anularía el saldo).
-    const punitoryPortion = round2(Math.min(afterRent, Math.max(totalPunitoryOwed - creditOnPunitory, 0)));
+    const punitoryPortion = round2(Math.min(afterRent, Math.max(
+      // Con los cargos cubiertos por el crédito, lo adeudado ya viene neto de la mora que pagó.
+      totalPunitoryOwed - (creditCoversCharges(debt) ? 0 : creditOnPunitory), 0,
+    )));
     const overpay = round2(Math.max(afterRent - punitoryPortion, 0));
 
     // Recibo numerado igual que un cobro de mes (EFECTIVO → número de la secuencia del grupo).
@@ -1072,7 +1138,12 @@ const payDebt = async (debtId, amount, paymentDate, paymentMethod = 'EFECTIVO', 
     // una deuda PAID) mostraba $420.180 en vez de los $506.180 reales.
     // `grossPunitoryToDate` (calculateDebtPunitory) SÍ es el bruto acumulado correcto
     // en cualquier escenario, se haya pagado en uno o varios pagos.
-    const newAccumulatedPunitory = forgivePunitorios ? 0 : grossPunitoryToDate;
+    // Condonar perdona lo impago; la mora que ya pagó el saldo a favor queda (si no, volvería
+    // como saldo a favor al mes siguiente).
+    const alreadyPaidPunitory = creditCoversCharges(debt)
+      ? round2(Math.max(credit + (debt.amountPaid || 0) - (debt.unpaidRentAmount || 0) - unpaidServicesNow, 0))
+      : 0;
+    const newAccumulatedPunitory = forgivePunitorios ? alreadyPaidPunitory : grossPunitoryToDate;
     // El saldo a favor (appliedCredit) reduce el TOTAL, no la base de punitorios.
     const newCurrentTotal = round2(debt.unpaidRentAmount + unpaidServicesNow + newAccumulatedPunitory - (debt.appliedCredit || 0) - newAmountPaid);
 
@@ -1349,9 +1420,10 @@ const previewBulkDebtPayment = async (groupId, debtIds, paymentDate, currentReco
     // 650.000 acá contra 570.000 en las otras dos vistas). El descuento reduce el TOTAL a
     // pagar — lo que NO reduce es la base de punitorios, y de eso se ocupa
     // `computePunitoryBase`, que tiene su propio clamp.
+    // `punitoryPaidSoFar`: mora ya pagada (efectivo o saldo a favor), incluida en pagos y crédito.
     const totalDue = round2(
       (currentRecord.rentAmount || 0) + (currentRecord.servicesTotal || 0)
-      + (preview.amount || 0) + (currentRecord.ivaAmount || 0) - previousBalance
+      + (preview.amount || 0) + (preview.punitoryPaidSoFar || 0) + (currentRecord.ivaAmount || 0) - previousBalance
     );
     const totalToPay = Math.max(round2(totalDue - amountPaid), 0);
     items.push({
@@ -1367,6 +1439,7 @@ const previewBulkDebtPayment = async (groupId, debtIds, paymentDate, currentReco
       iva: currentRecord.ivaAmount || 0,
       punitory: preview.amount || 0,
       punitoryDays: preview.days || 0,
+      punitoryPaidWithCredit: preview.punitoryPaidWithCredit || 0,
       previousBalance,
       totalToPay,
     });
@@ -1701,7 +1774,7 @@ const getUnpaidPeriods = async (groupId, contractId) => {
       id: true, monthlyRecordId: true, periodMonth: true, periodYear: true,
       periodLabel: true, contractId: true,
       unpaidRentAmount: true, unpaidServicesAmount: true, accumulatedPunitory: true,
-      appliedCredit: true, amountPaid: true, previousRecordPayment: true,
+      appliedCredit: true, amountPaid: true, previousRecordPayment: true, creditCoveredCharges: true,
     },
     orderBy: [{ periodYear: 'asc' }, { periodMonth: 'asc' }],
   });
@@ -2311,6 +2384,7 @@ const recalculateDebtFromMonthlyRecord = async (debtId, monthlyRecordId, db = pr
   // punitorios pendientes pero ya con pagos propios perdía ese punitorio pendiente.
   let accumulatedPunitory = debt.accumulatedPunitory || 0;
   let punitoryStartDate = debt.punitoryStartDate;
+  let creditCoveredCharges = !!debt.creditCoveredCharges;
 
   if ((debt.amountPaid || 0) === 0) {
     const contract = await db.contract.findUnique({ where: { id: debt.contractId } });
@@ -2328,13 +2402,23 @@ const recalculateDebtFromMonthlyRecord = async (debtId, monthlyRecordId, db = pr
       punitoryStartDate = new Date(monthlyRecord.periodYear, monthlyRecord.periodMonth - 1, 1);
     }
 
+    // Saldo a favor tardío: mismo criterio que `computeDebtDraft`.
+    const lateCredit = contract ? await lateCreditAnchor(monthlyRecord, preCloseTxs, contract, db) : null;
+    creditCoveredCharges = !!lateCredit;
+    if (lateCredit && anchorIsPayment) {
+      currentPunitoryAmount = round2(currentPunitoryAmount + lateCredit.paidByCredit);
+    } else if (lateCredit) {
+      currentPunitoryAmount = lateCredit.punitory;
+      punitoryStartDate = new Date(lateCredit.startDate);
+    }
+
     // Mismo invariante que createDebtFromMonthlyRecord (ver su comentario, caso Brunello
     // julio 2026): el catch-up solo puede aplicarse cuando el ancla es el día 1. Con ancla =
     // fecha del pago parcial, calculateDebtPunitory ya devenga ese tramo en vivo, y sumarlo
     // acá lo cobraba dos veces — peor todavía en esta función, que corre en CADA edición de
     // un servicio del mes cerrado con el `getTodayLocalString()` de ese momento, así que el
     // solapamiento crecía en cada toque.
-    if (!anchorIsPayment && contract && monthlyRecord.status !== 'COMPLETE' && !monthlyRecord.punitoryForgiven) {
+    if (!lateCredit && !anchorIsPayment && contract && monthlyRecord.status !== 'COMPLETE' && !monthlyRecord.punitoryForgiven) {
       try {
         const amountPaid = monthlyRecord.amountPaid || 0;
         const servicesTotal = monthlyRecord.servicesTotal || 0;
@@ -2412,6 +2496,7 @@ const recalculateDebtFromMonthlyRecord = async (debtId, monthlyRecordId, db = pr
       previousRecordPayment: monthlyRecord.amountPaid || 0,
       accumulatedPunitory: unpaidPunitory,
       punitoryStartDate,
+      creditCoveredCharges,
       currentTotal: newCurrentTotal,
       status: newStatus,
       closedAt,
@@ -2660,8 +2745,7 @@ const syncDebtAppliedCreditFromRecord = async (
   // que si ese mismo pago se hubiera imputado a esta deuda con "Pagar varios". Si el crédito no
   // alcanza, sólo topea `appliedCredit` y la deuda sigue abierta devengando a hoy.
   const livePunitory = await calculateDebtPunitory(debt, calculationDate, { ...(preloaded || {}), db: tx }, true);
-  const debtHasPayment = (debt.amountPaid || 0) > 0 || (debt.previousRecordPayment || 0) > 0;
-  const liveTotalCeiling = debtHasPayment
+  const liveTotalCeiling = debtHasPayment(debt)
     ? round2(Math.max(
       (debt.unpaidRentAmount || 0) + (debt.unpaidServicesAmount || 0) + (debt.accumulatedPunitory || 0)
       + (livePunitory.amount || 0) - (debt.amountPaid || 0), 0,
@@ -2705,6 +2789,7 @@ const syncDebtAppliedCreditFromRecord = async (
     where: { id: debt.id },
     data: {
       appliedCredit: newAppliedCredit,
+      ...creditLostReset({ ...debt, appliedCredit: newAppliedCredit }),
       currentTotal: settledByCredit ? 0 : newCurrentTotal,
       ...(settledByCredit ? {
         accumulatedPunitory: round2(livePunitory.grossPunitoryToDate || 0),
@@ -2736,6 +2821,7 @@ const reopenDebtIfCreditLost = async (debtId, currentPreviousBalance, tx = prism
     where: { id: debt.id },
     data: {
       appliedCredit: newAppliedCredit,
+      ...creditLostReset({ ...debt, appliedCredit: newAppliedCredit }),
       currentTotal: Math.max(newNet, 0),
       ...(stillCovered ? {} : {
         status: (debt.amountPaid || 0) > 0 ? 'PARTIAL' : 'OPEN',
@@ -2747,6 +2833,7 @@ const reopenDebtIfCreditLost = async (debtId, currentPreviousBalance, tx = prism
 
 module.exports = {
   debtNetAtAnchor,
+  debtHasPayment,
   computeDebtDraft,
   reopenDebtIfCreditLost,
   isDebtSettledAtAnchor,

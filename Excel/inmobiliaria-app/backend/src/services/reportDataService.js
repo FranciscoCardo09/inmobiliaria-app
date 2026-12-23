@@ -1,6 +1,6 @@
 // Report Data Service - Prisma queries for all report types
 const { numeroATexto, sumPunitoryConcepts } = require('../utils/helpers');
-const { round2, diffCalendarDays } = require('../utils/punitory');
+const { round2, diffCalendarDays, storedCreditPaidPunitory } = require('../utils/punitory');
 const { MONTH_NAMES } = require('../utils/constants');
 const { formatServiceLabel } = require('../utils/serviceLabel');
 // A-25: "hoy" del negocio en ART, TZ-inmune (ver dateUtils.js). El servidor
@@ -615,7 +615,8 @@ const getPagoEfectivoFromRecord = async (groupId, monthlyRecordId, transactionId
     // punitorio hasta la fecha de corte). OJO: con pagos parciales el monto NO es
     // días×tasa×base (cada pago baja la base sobre la que siguen corriendo), por eso los
     // días son el tiempo transcurrido, no una reconstrucción lineal del monto.
-    let truePunitory = sumPunitoryConcepts(txs);
+    // Más la mora que pagó el saldo a favor (sin concepto propio): si no, el total sale en $0.
+    let truePunitory = round2(sumPunitoryConcepts(txs) + (storedCreditPaidPunitory(txs) || 0));
     let punitoryDaysLabel = record.punitoryDays || 0;
     if (record.debt) {
       const debtStart = record.debt.punitoryStartDate ? new Date(record.debt.punitoryStartDate) : null;
@@ -869,7 +870,7 @@ const getControlMensualData = async (groupId, month, year) => {
       punitoriosOut = r2(r.debt.accumulatedPunitory || 0);
       totalOut = r2(r.totalDue);
     } else {
-      punitoriosOut = r2(r.punitoryForgiven ? 0 : sumPunitoryConcepts(txs));
+      punitoriosOut = r2((r.punitoryForgiven ? 0 : sumPunitoryConcepts(txs)) + (storedCreditPaidPunitory(txs) || 0));
       totalOut = r2(r.totalDue);
     }
 

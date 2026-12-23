@@ -1,6 +1,7 @@
 // Monthly Record Service - Core auto-generation and control logic
 const { calculatePunitoryV2, getHolidaysForYear, round2, computePunitoryBase, computeGrossRecordPunitory, debtDelinquencyDays } = require('../utils/punitory');
-const { calculateDebtPunitory } = require('./debtService');
+const { calculateDebtPunitory, debtHasPayment: hasDebtPayment } = require('./debtService');
+const { lastPaymentDate, previousRecordCreditDate, lastPaymentDateBefore } = require('./creditDate');
 const { calculateNextAdjustmentMonth } = require('./adjustmentService');
 const { MONTH_NAMES } = require('../utils/constants');
 const { sumPunitoryConcepts } = require('../utils/helpers');
@@ -558,33 +559,6 @@ const attachCreditOrigin = async (records, month, year) => {
       periodYear: t.monthlyRecord.periodYear,
     };
   }
-};
-
-/** Fecha del saldo a favor de cada contrato para (month, year): último pago del mes anterior más cercano con pagos. Sólo lectura. */
-const lastPaymentDateBefore = async (contractIds, month, year) => {
-  const out = new Map();
-  if (!contractIds.length) return out;
-  const txs = await prisma.paymentTransaction.findMany({
-    where: {
-      monthlyRecord: {
-        contractId: { in: contractIds },
-        OR: [{ periodYear: { lt: year } }, { periodYear: year, periodMonth: { lt: month } }],
-      },
-      paymentDate: { gte: new Date(year - 1, month - 1, 1) },
-    },
-    select: { paymentDate: true, monthlyRecord: { select: { contractId: true, periodMonth: true, periodYear: true } } },
-  });
-  // Igual que `runningCreditDate`: el último pago del mes ANTERIOR más cercano que tuvo pagos.
-  const mejor = new Map();
-  for (const t of txs) {
-    const c = t.monthlyRecord.contractId;
-    const k = t.monthlyRecord.periodYear * 12 + t.monthlyRecord.periodMonth;
-    const d = new Date(t.paymentDate);
-    const x = mejor.get(c);
-    if (!x || k > x.k || (k === x.k && d > x.d)) mejor.set(c, { k, d });
-  }
-  for (const [c, x] of mejor) out.set(c, x.d);
-  return out;
 };
 
 const getOrCreateMonthlyRecords = async (groupId, periodMonth, periodYear) => {
@@ -1419,6 +1393,8 @@ const _floatsDiffer = (a, b) => Math.abs((a || 0) - (b || 0)) >= 0.01;
  * quedaba debiendo $10.456,92 que ya estaban pagados.
  */
 const _preClosePunitoryShift = (debt, record) => {
+  // El crédito cubrió los cargos: la Deuda ya descontó esa mora al nacer (recibos reales).
+  if (debt.creditCoveredCharges) return 0;
   if (!record || !debt.createdAt || !(debt.previousRecordPayment > 0)) return 0;
   const debtCreatedAt = new Date(debt.createdAt).getTime();
   const preClosePun = (record.transactions || [])
@@ -1461,7 +1437,7 @@ const _punitoryOutsideConcepts = (debt, livePun, record = null) => {
   // pago (`hasPayment`): sin ningún pago, `livePun.amount` es el bruto completo desde el
   // día 1, ya sin descontar nada, y reponer acá lo sumaba de más (caso 2026-09-28: junio
   // mostraba $415.832,45 en vez de $269.308,53 mientras la deuda seguía abierta).
-  const debtHasPayment = (debt.amountPaid || 0) > 0 || (debt.previousRecordPayment || 0) > 0;
+  const debtHasPayment = hasDebtPayment(debt);
   const creditOnPunitory = (livePun && !debtHasPayment) ? 0 : round2(Math.min(
     Math.max((debt.appliedCredit || 0) - base, 0),
     debt.accumulatedPunitory || 0
@@ -1471,35 +1447,6 @@ const _punitoryOutsideConcepts = (debt, livePun, record = null) => {
     : 0;
   return round2(Math.max(liveUnpaid + creditOnPunitory - _preClosePunitoryShift(debt, record), 0));
 };
-
-/** Fecha (Date) del último pago de una lista de transacciones, por fecha de pago. */
-function _lastPaymentDate(transactions) {
-  let last = null;
-  for (const t of transactions || []) {
-    const d = new Date(t.paymentDate);
-    if (!last || d > last) last = d;
-  }
-  return last;
-}
-
-/**
- * Fecha en que se generó el saldo a favor que `record` recibe del mes anterior: el último pago
- * de ese mes (o, si no tuvo pagos, la del anterior, y así). `null` si no se puede saber (p. ej.
- * el primer mes de un contrato renovado): ahí se sigue calculando a hoy.
- */
-async function _previousRecordCreditDate(record, tx) {
-  const prevs = await tx.monthlyRecord.findMany({
-    where: { contractId: record.contractId, monthNumber: { lt: record.monthNumber } },
-    orderBy: { monthNumber: 'desc' },
-    take: 6,
-    select: { transactions: { select: { paymentDate: true } } },
-  });
-  for (const p of prevs) {
-    const d = _lastPaymentDate(p.transactions);
-    if (d) return d;
-  }
-  return null;
-}
 
 /** "YYYY-MM-DD" (día local) de la fecha del crédito, nunca posterior a hoy; hoy si no hay fecha. */
 function creditCalculationDate(creditDate) {
@@ -1638,7 +1585,7 @@ const _recalculateCore = async (recordIds, tx) => {
       ? record.previousBalance
       : runningPreviousBalance;
     const activeCreditDate = isNewContract
-      ? (record.previousBalance > 0 ? await _previousRecordCreditDate(record, tx) : null)
+      ? (record.previousBalance > 0 ? await previousRecordCreditDate(record, tx) : null)
       : runningCreditDate;
 
     const ivaAmount = record.includeIva ? record.rentAmount * 0.21 : 0;
@@ -1815,7 +1762,7 @@ const _recalculateCore = async (recordIds, tx) => {
     // fantasma (caso Yocsina 1615, Julio 2026: $11.142,92 condonados sobre un mes que ya
     // tenía +$0,08). Mismo criterio que `carryForwardCredit` del refresh, que mira `balance`.
     runningPreviousBalance = Math.max(Math.min(effectiveBalance, balance), 0);
-    runningCreditDate = _lastPaymentDate(record.transactions) || activeCreditDate;
+    runningCreditDate = lastPaymentDate(record.transactions) || activeCreditDate;
 
     const isPaid = status === 'COMPLETE';
     const fullPaymentDate = isPaid && !record.fullPaymentDate ? new Date() : (isPaid ? record.fullPaymentDate : null);

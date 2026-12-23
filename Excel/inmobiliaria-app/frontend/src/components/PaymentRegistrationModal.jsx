@@ -123,6 +123,11 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
   // servicios, así que se suma al total para no proponer de menos (p. ej. al agregar un
   // servicio o el IVA a un mes ya pagado con mora).
   const punitoryPaidSoFar = punitoryPreview?.punitoryPaidSoFar || 0
+  // Saldo a favor que entró después del vencimiento: hubo mora hasta ese día y una parte la pagó
+  // el mismo saldo. Se muestra entera para que el desglose sume el restante.
+  const punitoryPaidWithCredit = punitoryPreview?.punitoryPaidWithCredit || 0
+  const lateCreditDate = punitoryPreview?.lateCreditDate || null
+  const punitoryShown = punitoryAmount + punitoryPaidWithCredit
   const totalDue = Math.round(alquiler + servicios + punitoryAmount + punitoryPaidSoFar + iva - aFavorAnterior)
   const remaining = Math.max(totalDue - Math.round(alreadyPaid), 0)
 
@@ -403,7 +408,7 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
             <p className="text-sm">
               {record?.periodLabel || bulk.debts[0].periodLabel} quedó debiendo{' '}
               <span className="font-mono font-semibold">{formatCurrency(bulk.debts[0].total)}</span> y no se había
-              pasado a deuda al cerrar. Se cobra como deuda (mora sobre el alquiler completo, igual que un mes cerrado).
+              pasado a deuda al cerrar. Se cobra como deuda, igual que un mes cerrado.
             </p>
             <Button variant="primary" size="sm" className="w-full" onClick={() => setShowBulkModal(true)}>
               <CurrencyDollarIcon className="w-4 h-4" />
@@ -447,7 +452,7 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
 
             {/* Punitorios */}
             <div className="flex justify-between">
-              <span className={punitoryAmount > 0 ? 'text-error' : ''}>
+              <span className={punitoryShown > 0 ? 'text-error' : ''}>
                 {/* Label: "Punitorios Total" solo si hay tanto acumulados como nuevos */}
                 {punitoryPreview?.accumulatedPunitory > 0 && punitoryPreview?.newPunitory > 0
                   ? 'Punitorios Total'
@@ -461,15 +466,15 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
                   <span className="text-xs text-success ml-1">(Condonados)</span>
                 )}
               </span>
-              <span className={`font-mono ${punitoryAmount > 0 ? 'text-error' : ''}`}>
-                {forgivePunitorios ? '$0' : formatCurrency(punitoryAmount)}
+              <span className={`font-mono ${punitoryShown > 0 ? 'text-error' : ''}`}>
+                {formatCurrency(punitoryShown)}
               </span>
             </div>
             {/* Punitory detail */}
             {punitoryPreview && !forgivePunitorios && (
               <div className="text-[11px] text-base-content/50 ml-2 space-y-0.5">
                 <div>Vencimiento: día {punitoryPreview.punitoryGraceDay} ({formatDateLocal(punitoryPreview.graceDate)})</div>
-                {punitoryPreview.days > 0 && (
+                {punitoryPreview.days > 0 && !lateCreditDate && (
                   <>
                     <div>Tasa diaria: {((punitoryPreview.punitoryPercent || 0) * 100).toFixed(2)}% sobre {formatCurrency(punitoryPreview.unpaidRentForPunitory != null ? punitoryPreview.unpaidRentForPunitory : (punitoryPreview.unpaidRent != null ? punitoryPreview.unpaidRent : punitoryPreview.baseRent))}</div>
                     {punitoryPreview.fromDate && punitoryPreview.toDate && (
@@ -478,14 +483,22 @@ export default function PaymentRegistrationModal({ record: recordProp, groupId, 
                   </>
                 )}
                 {/* Solo mostrar "sin punitorios" si realmente NO hay ningún punitorio (ni acumulados) */}
-                {punitoryPreview.days === 0 && !(punitoryPreview.accumulatedPunitory > 0) && (
+                {punitoryPreview.days === 0 && !(punitoryPreview.accumulatedPunitory > 0) && !(punitoryPaidWithCredit > 0) && (
                   <div className="text-success">Pago dentro del plazo — sin punitorios</div>
+                )}
+                {lateCreditDate && (
+                  <div>
+                    Mora sobre el alquiler completo hasta el <span className="font-semibold">{formatDateLocal(lateCreditDate)}</span>, cuando entró el saldo a favor
+                  </div>
+                )}
+                {punitoryPaidWithCredit > 0 && (
+                  <div>Pagados con el saldo a favor: <span className="font-semibold">{formatCurrency(punitoryPaidWithCredit)}</span></div>
                 )}
                 {punitoryPreview.accumulatedPunitory > 0 && (
                   <div className="mt-0.5 text-error/80 space-y-0.5">
-                    <div>Punitorios acumulados: <span className="font-semibold">{formatCurrency(punitoryPreview.accumulatedPunitory)}</span></div>
+                    <div>{lateCreditDate ? 'Punitorios impagos a esa fecha' : 'Punitorios acumulados'}: <span className="font-semibold">{formatCurrency(punitoryPreview.accumulatedPunitory)}</span></div>
                     {punitoryPreview.newPunitory > 0 && (
-                      <div>Punitorios nuevos ({punitoryPreview.days} día(s)): <span className="font-semibold">{formatCurrency(punitoryPreview.newPunitory)}</span></div>
+                      <div>{lateCreditDate ? 'Punitorios desde esa fecha' : `Punitorios nuevos (${punitoryPreview.days} día(s))`}: <span className="font-semibold">{formatCurrency(punitoryPreview.newPunitory)}</span></div>
                     )}
                   </div>
                 )}
